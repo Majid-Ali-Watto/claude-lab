@@ -1,0 +1,11 @@
+__pycache__/
+*.py[oc]
+build/
+dist/
+*.egg-info
+.venv
+.pytest_cache/
+.ruff_cache/
+
+# Secrets: holds the API key and the Claude OAuth token.
+.env

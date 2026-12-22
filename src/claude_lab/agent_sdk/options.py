@@ -1,0 +1,84 @@
+"""One place that turns an AgentConfig into ClaudeAgentOptions, with safe defaults.
+
+Defaults that matter:
+  permission_mode "dontAsk"  anything not in allowed_tools is denied, with no prompt (headless-safe)
+  isolation                  user settings and user-registered MCP servers are not loaded
+  max_turns / max_budget_usd a runaway agent stops by itself
+  auth                       the subscription token is passed, the API key is blanked
+"""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from claude_agent_sdk import AgentDefinition, ClaudeAgentOptions, HookMatcher
+from claude_agent_sdk.types import PermissionMode
+
+from claude_lab.common.models import DEFAULT_MODEL
+from claude_lab.config import Feature, Settings, get_settings
+
+
+@dataclass
+class AgentConfig:
+    system_prompt: str | None = None
+    allowed_tools: list[str] = field(default_factory=list)
+    disallowed_tools: list[str] = field(default_factory=list)
+    permission_mode: PermissionMode = "dontAsk"
+    max_turns: int = 8
+    max_budget_usd: float | None = 0.50
+    model: str | None = DEFAULT_MODEL
+    fallback_model: str | None = None
+    effort: str | None = None  # low, medium, high, xhigh, max
+    agents: dict[str, AgentDefinition] | None = None
+    mcp_servers: dict[str, Any] = field(default_factory=dict)
+    hooks: dict[str, list[HookMatcher]] | None = None
+    can_use_tool: Any = None
+    output_format: dict[str, Any] | None = None
+    # [] = isolated: ignore ~/.claude (CLAUDE.md, hooks, MCP servers). ["project"] loads this repo's .claude/.
+    setting_sources: list[str] = field(default_factory=list)
+    skills: list[str] | None = None
+    cwd: Path | None = None
+    resume: str | None = None
+    fork_session: bool = False
+    checkpoints: bool = False  # lets a Conversation rewind files
+
+
+def sdk_env(settings: Settings) -> dict[str, str]:
+    """Environment for the Claude Code process.
+
+    ANTHROPIC_API_KEY is blanked on purpose: if it were set, Claude Code would bill the API
+    account instead of using the subscription.
+    """
+    env = {"ANTHROPIC_API_KEY": ""}
+    if settings.sdk_token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = settings.sdk_token
+    return env
+
+
+def build_options(config: AgentConfig, settings: Settings | None = None) -> ClaudeAgentOptions:
+    settings = settings or get_settings()
+    settings.require(Feature.SDK)
+    return ClaudeAgentOptions(
+        system_prompt=config.system_prompt,
+        allowed_tools=config.allowed_tools,
+        disallowed_tools=config.disallowed_tools,
+        permission_mode=config.permission_mode,
+        max_turns=config.max_turns,
+        max_budget_usd=config.max_budget_usd,
+        model=config.model,
+        fallback_model=config.fallback_model,
+        effort=config.effort,  # type: ignore[arg-type]
+        agents=config.agents,
+        mcp_servers=config.mcp_servers,
+        strict_mcp_config=True,  # only the servers in this config, not the ones registered in ~/.claude.json
+        hooks=config.hooks,  # type: ignore[arg-type]
+        can_use_tool=config.can_use_tool,
+        output_format=config.output_format,
+        setting_sources=config.setting_sources,  # type: ignore[arg-type]
+        skills=config.skills,
+        cwd=config.cwd,
+        resume=config.resume,
+        fork_session=config.fork_session,
+        enable_file_checkpointing=config.checkpoints,
+        env=sdk_env(settings),
+    )

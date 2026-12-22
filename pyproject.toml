@@ -1,0 +1,42 @@
+[project]
+name = "claude-lab"
+version = "0.1.0"
+description = "A hands-on lab for the Claude Messages API and the Claude Agent SDK, with a mocked API for running without a key."
+authors = [{ name = "Majid Ali", email = "majidaliqau@gmail.com" }]
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.24.0",
+    "claude-agent-sdk>=0.2.201",
+    "httpx2>=2.18",
+    "prompt-toolkit>=3.0.53",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "rich>=15.0.0",
+]
+
+[project.scripts]
+claude-lab = "claude_lab.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF"]

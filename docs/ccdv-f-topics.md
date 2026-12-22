@@ -1,0 +1,40 @@
+# CCDV-F topics in Claude Lab
+
+Maps the Claude Certified Developer – Foundations domains to the code in this project. Weights are as reported by third-party study guides; check Anthropic's official exam guide before relying on them.
+
+Coverage is meant to be **Strong** in every domain (my own judgment, not an official score). Each row names the file to read. "MA" is `messages_api`, "SDK" is `agent_sdk`. Most topics are in both so that you can compare the raw API with the SDK.
+
+| Domain (weight) | Topic | MA | SDK |
+|---|---|---|---|
+| Applications and Integration (20%) | Client setup, real or mock, no SDK retries | `client.py`, `mock.py` | `options.py` |
+| | System prompt, multi-turn history, stop reasons, stop sequences, extended thinking | `basic.py` | `options.py` |
+| | Streaming and cancelling | `streaming.py` | `runner.py` (`stream_agent`) |
+| | Structured output (JSON schema, forced tool, validation retry) | `structured.py` | `structured.py` |
+| | Images and PDFs | `multimodal.py` | |
+| | Batches (half price, async) | `batches.py` | |
+| | Authentication | `config.py` | `credentials.py`, `options.py` (`sdk_env`) |
+| | Error handling, retries, `retry-after`, fallback model | `resilience.py` | `runner.py` (`AgentRunError`), `options.py` |
+| Agents and Workflows (17%) | Tool-use loop (parallel calls, `pause_turn`, max turns) | `tools.py` | `runner.py` |
+| | Human approval for write tools | `tools.py` (`Approver`) | `permissions.py` |
+| | Subagents | | `subagents.py`, `.claude/agents/` |
+| | Plan, approve, execute, review; parallel fan-out | | `workflows.py` |
+| | Sessions: resume, fork, rewind, interrupt | | `sessions.py` |
+| Prompt and Context Engineering (15%) | Structured prompts, few-shot, untrusted data tags | `common/prompts.py` | `subagents.py` |
+| | Prompt caching (markers, TTL, hit report) | `caching.py` | |
+| | Token counting, history trimming, compaction, paging | `context.py` | |
+| Model Selection and Optimization (12%) | Model catalog, selection by task, cost estimate, budget | `common/models.py` | `options.py` (`model`, `effort`, `max_budget_usd`) |
+| | Usage and cost ledger | `common/usage.py` | `runner.py` (`cost_usd`) |
+| Eval, Testing, and Debugging (10%) | Code graders, model grader, repeats, model comparison | `evals/` | `evals/adapters.py` |
+| | Offline tests with a mock and a fake `query` | `tests/messages_api/` | `tests/agent_sdk/` |
+| Tools and MCP (10%) | Tool schemas from Pydantic, validation, errors as results | `tools.py` | `tools.py` (in-process MCP, annotations) |
+| | External MCP servers, allowed tool names | | `mcp_servers.py` |
+| Claude Code (8%) | Project agents, skill, command, CLAUDE.md, `setting_sources` | | `.claude/`, `options.py` |
+| | Hooks (PreToolUse guard, PostToolUse audit) | | `hooks.py` |
+| | Permission modes, allow/deny, `can_use_tool` | | `permissions.py`, `policy.py` |
+| Security and Safety (8%) | Redaction, untrusted data, truncation | `common/safety.py` | `hooks.py`, `permissions.py` |
+| | Safe arithmetic instead of `eval` | `demo_tools.py` | |
+| | Secret handling: `.env` 600, masked, API key blanked for SDK | `credentials.py` | `options.py` |
+
+## Not shown live
+
+The Messages API runs against the mock unless `ANTHROPIC_API_KEY` is set, so real token counts, cache hits and batch timing are simulated. The SDK module was run live once (a one-turn `sdk ask`). Subagents, hooks, permissions, sessions and workflows are tested against a fake `query`, not yet run live, so try them with `claude-lab sdk subagents ...` before relying on them.
