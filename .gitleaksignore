@@ -1,0 +1,4 @@
+# Fake tokens in redaction tests (reviewed, not secrets).
+b3b9fd9fb6b702e38a2c115a50b9a2079141bf8e:tests/agent_sdk/test_options_runner.py:generic-api-key:90
+68f2a386d92527d278ace79df3858b08b7a29204:tests/common/test_safety.py:generic-api-key:15
+b3b9fd9fb6b702e38a2c115a50b9a2079141bf8e:tests/messages_api/test_tools.py:generic-api-key:55
