@@ -1,6 +1,6 @@
 import pytest
 
-from claude_lab.errors import LoopLimitError
+from claude_lab.errors import LoopLimitError, UnusableReplyError
 from claude_lab.messages_api.demo_tools import build_demo_tools, safe_eval
 from claude_lab.messages_api.mock import MockAnthropic, text_reply, tool_calls
 from claude_lab.messages_api.tools import Tool, ToolCall, ToolRegistry, run_tool_loop
@@ -71,6 +71,29 @@ def test_forced_tool_choice_only_on_first_turn():
     assert "tool_choice" in mock.calls[0] and "tool_choice" not in mock.calls[1]
 
 
+def test_requests_are_cached():
+    mock = MockAnthropic()
+    run_tool_loop(mock, registry(), "x")
+    assert mock.calls[0]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_refused_or_cut_off_tool_call_is_an_error_and_leaves_the_history_usable():
+    cut = tool_calls(("save_note", {"title": "t"})).model_copy(update={"stop_reason": "max_tokens"})
+    for reply in (cut, text_reply("", stop_reason="refusal")):
+        history = []
+        with pytest.raises(UnusableReplyError):
+            run_tool_loop(MockAnthropic([reply]), registry(), "x", history=history)
+        assert history == []
+
+
+def test_cut_off_text_is_returned_with_a_warning():
+    events = []
+    out = run_tool_loop(
+        MockAnthropic([text_reply("part", stop_reason="max_tokens")]), registry(), "x", on_event=events.append
+    )
+    assert out.text == "part" and any("cut off" in e.text for e in events)
+
+
 def test_pause_turn_continues():
     mock = MockAnthropic([text_reply("working", stop_reason="pause_turn"), text_reply("final")])
     assert run_tool_loop(mock, registry(), "x").text == "final"
@@ -82,6 +105,6 @@ def test_safe_eval(expr, value):
 
 
 def test_safe_eval_rejects_code_and_huge_powers():
-    for bad in ("__import__('os')", "2**1000", "abs(1)"):
+    for bad in ("__import__('os')", "2**1000", "abs(1)", "((9**99)**99)**99"):
         with pytest.raises((ValueError, SyntaxError)):
             safe_eval(bad)

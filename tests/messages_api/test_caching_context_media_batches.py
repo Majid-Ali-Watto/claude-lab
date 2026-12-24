@@ -3,8 +3,9 @@ import base64
 import pytest
 
 from claude_lab.common.usage import CallUsage
+from claude_lab.errors import UnusableReplyError
 from claude_lab.messages_api import batches, caching, context, multimodal
-from claude_lab.messages_api.mock import MockAnthropic, text_reply
+from claude_lab.messages_api.mock import MockAnthropic, api_error, text_reply
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 20
 USER = {"role": "user", "content": "q"}
@@ -33,6 +34,7 @@ def test_changed_prefix_misses_the_cache():
 
 def test_cache_report_without_cache_use():
     assert caching.cache_report(CallUsage("claude-haiku-5-5", 100, 10)).saved_usd == 0
+    assert caching.cache_report(CallUsage("not-in-the-catalog", 100, 10)).saved_usd is None
 
 
 # ---- context
@@ -73,6 +75,22 @@ def test_compact_replaces_old_turns_with_a_summary():
     out = context.compact(mock, turns(5), keep_last_turns=2)
     assert "discussed five topics" in out[0]["content"] and out[1]["role"] == "assistant" and len(out) == 2 + 4
     assert context.compact(mock, turns(1), keep_last_turns=2) == turns(1)
+
+
+@pytest.mark.parametrize("stop,text", [("max_tokens", "half a sum"), ("refusal", ""), ("end_turn", " ")])
+def test_compact_never_replaces_history_with_an_unusable_summary(stop, text):
+    with pytest.raises(UnusableReplyError):
+        context.compact(MockAnthropic([text_reply(text, stop_reason=stop)]), turns(5))
+
+
+def test_thinking_is_dropped_only_when_the_start_of_the_history_changes():
+    thinking = {"type": "thinking", "thinking": "", "signature": "s"}
+    msgs = [*turns(4), USER, {"role": "assistant", "content": [thinking, {"type": "text", "text": "a"}]}]
+    count = lambda m: len(m)  # noqa: E731
+    assert context.fit_history(msgs, 100, count) == msgs
+    cut = [{"role": "assistant", "content": [{"type": "text", "text": "a"}]}]
+    assert context.fit_history(msgs, 2, count)[1:] == cut
+    assert context.compact(MockAnthropic(["sum"]), msgs, keep_last_turns=1)[-1:] == cut
 
 
 def test_count_tokens_and_paginate():
@@ -123,6 +141,23 @@ def test_batch_polls_until_ended_and_collects(no_sleep):
 def test_batch_reports_failures_per_item(no_sleep):
     report = batches.run_batch(MockAnthropic(batch_errors={"c1"}), items(), sleep=no_sleep)
     assert report.failed == {"c1": "errored"} and len(report.succeeded) == 2
+
+
+def test_refused_and_cut_off_items_are_failures():
+    mock = MockAnthropic(
+        [text_reply("a"), text_reply("", stop_reason="refusal"), text_reply("b", stop_reason="max_tokens")]
+    )
+    report = batches.run_batch(mock, items(), sleep=lambda s: None)
+    assert report.succeeded == {"c0": "a"} and report.failed == {"c1": "refusal", "c2": "max_tokens"}
+
+
+def test_a_failed_poll_is_retried(monkeypatch):
+    mock = MockAnthropic()
+    real, errors = mock.messages.batches.retrieve, [api_error(529)]
+    monkeypatch.setattr(
+        mock.messages.batches, "retrieve", lambda i: (_ for _ in ()).throw(errors.pop()) if errors else real(i)
+    )
+    assert batches.run_batch(mock, items(), sleep=lambda s: None).ok and not errors
 
 
 def test_duplicate_ids_rejected_and_timeout_cancels():

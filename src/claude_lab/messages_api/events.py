@@ -28,8 +28,4 @@ def retry_notifier(emit: Emit) -> Callable[[str], None]:
 def done_event(ledger: UsageLedger, started: float, *, turns: int | None = None) -> LoopEvent:
     """The closing line of a task: time, tokens and cost. `started` comes from time.monotonic()."""
     turn_text = f"{turns} turn(s), " if turns is not None else ""
-    try:
-        usage = ledger.summary()
-    except KeyError:  # a model id outside the catalog has no price
-        usage = f"{ledger.input_tokens} in / {ledger.output_tokens} out tokens, cost unknown"
-    return LoopEvent("done", f"{turn_text}{time.monotonic() - started:.1f}s, {usage}")
+    return LoopEvent("done", f"{turn_text}{time.monotonic() - started:.1f}s, {ledger.summary()}")

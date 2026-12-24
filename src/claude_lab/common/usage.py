@@ -58,7 +58,11 @@ class UsageLedger:
         return sum(c.cache_read_tokens for c in self.calls) / self.input_tokens if self.input_tokens else 0.0
 
     def summary(self) -> str:
+        try:
+            cost = f"~${self.cost_usd:.4f}"
+        except KeyError:  # a model id outside the catalog has no price
+            cost = "cost unknown"
         return (
             f"{len(self.calls)} calls, {self.input_tokens} in / {self.output_tokens} out tokens, "
-            f"cache hit {self.cache_hit_ratio:.0%}, ~${self.cost_usd:.4f}"
+            f"cache hit {self.cache_hit_ratio:.0%}, {cost}"
         )

@@ -43,9 +43,13 @@ class AgentResult:
     permission_denials: list[Any] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
 
+    @property
+    def failed(self) -> bool:
+        return self.is_error or self.subtype.startswith("error")
+
     def raise_for_error(self) -> "AgentResult":
         """subtypes like error_max_turns and error_max_budget_usd mean a limit stopped the run."""
-        if self.is_error or self.subtype.startswith("error"):
+        if self.failed:
             raise AgentRunError(f"Agent stopped ({self.subtype or 'error'}): {'; '.join(self.errors) or self.text}")
         return self
 

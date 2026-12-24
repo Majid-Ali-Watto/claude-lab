@@ -13,10 +13,10 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from claude_lab.common.models import DEFAULT_MODEL
+from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
 from claude_lab.common.safety import redact, truncate_middle, wrap_untrusted
 from claude_lab.common.usage import CallUsage, UsageLedger
-from claude_lab.errors import LoopLimitError
+from claude_lab.errors import LoopLimitError, UnusableReplyError
 from claude_lab.messages_api.basic import as_param, text_of
 from claude_lab.messages_api.client import Client
 from claude_lab.messages_api.events import Emit, LoopEvent, done_event, no_emit, retry_notifier
@@ -104,7 +104,7 @@ def run_tool_loop(
     *,
     model: str = DEFAULT_MODEL,
     system: str | None = None,
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     max_turns: int = 8,
     approve: Approver | None = None,
     first_tool_choice: dict[str, Any] | None = None,
@@ -113,9 +113,11 @@ def run_tool_loop(
     on_event: Emit | None = None,
     history: list[dict[str, Any]] | None = None,
 ) -> LoopResult:
-    """Loop until the model stops asking for tools. Raises LoopLimitError after max_turns.
+    """Loop until the model stops asking for tools. Raises LoopLimitError after max_turns, and
+    UnusableReplyError for a refusal or a reply cut off inside a tool call (its input is incomplete).
 
     first_tool_choice forces a tool on the first turn only: forcing it on every turn would never end.
+    Of the catalog only Haiku accepts a forced tool; the others answer 400.
     `history` makes it a chat: the turn is appended to that list in place, and cut back off it if the loop fails.
     """
     ledger = ledger or UsageLedger()
@@ -133,6 +135,7 @@ def run_tool_loop(
                 "max_tokens": max_tokens,
                 "messages": messages,
                 "tools": registry.definitions(),
+                "cache_control": {"type": "ephemeral"},  # each turn resends the whole prefix: read it from the cache
             }
             if system:
                 request["system"] = system
@@ -146,6 +149,11 @@ def run_tool_loop(
             if message.stop_reason == "pause_turn":  # a server-side tool is still working: send it back as is
                 continue
             if message.stop_reason != "tool_use":
+                cut_call = any(b.type == "tool_use" for b in message.content)
+                if cut_call or message.stop_reason in ("refusal", "schema_enforcement_failed"):
+                    raise UnusableReplyError(f"Model stopped with {message.stop_reason}; no usable reply.")
+                if message.stop_reason in ("max_tokens", "model_context_window_exceeded"):
+                    emit(LoopEvent("note", f"reply cut off ({message.stop_reason}); raise max_tokens", True))
                 emit(LoopEvent("answer", text_of(message)))
                 emit(done_event(UsageLedger(ledger.calls[first_call:]), started, turns=turn))
                 return LoopResult(text_of(message), messages, turn, calls, ledger)

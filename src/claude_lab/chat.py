@@ -58,9 +58,14 @@ async def sdk_chat(
         if line == "/help":
             out(SDK_HELP)
         elif line.startswith("/model "):
-            status.model = line.split(maxsplit=1)[1]
-            await conversation.switch_model(status.model)
-            out(f"model: {status.model}")
+            model = line.split(maxsplit=1)[1]
+            try:
+                await conversation.switch_model(model)
+            except LabError as exc:
+                out(f"error: {exc}")
+                continue
+            status.model = model
+            out(f"model: {model}")
         else:
             text = ""
             with progress.working():
@@ -70,6 +75,7 @@ async def sdk_chat(
                         if event.result:
                             total += event.result.cost_usd
                             text = event.result.text
+                            event.result.raise_for_error()  # a limit or API error is not an answer
                 except LabError as exc:  # one failed turn must not end the chat
                     out(f"error: {exc}")
             if text:

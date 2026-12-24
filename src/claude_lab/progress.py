@@ -95,7 +95,8 @@ class Progress:
             case "result" if e.result:
                 self._pending = ""
                 r = e.result
-                self._p(f"✔ done: {r.num_turns} turn(s), {r.duration_ms / 1000:.1f}s, ${r.cost_usd:.4f}", "green")
+                head, style = (f"✘ stopped ({r.subtype})", "red") if r.failed else ("✔ done", "green")
+                self._p(f"{head}: {r.num_turns} turn(s), {r.duration_ms / 1000:.1f}s, ${r.cost_usd:.4f}", style)
 
     def _flush_text(self) -> None:
         if self._pending:

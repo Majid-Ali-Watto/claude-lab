@@ -7,9 +7,9 @@ Coverage is meant to be **Strong** in every domain (my own judgment, not an offi
 | Domain (weight) | Topic | MA | SDK |
 |---|---|---|---|
 | Applications and Integration (20%) | Client setup, real or mock, no SDK retries | `client.py`, `mock.py` | `options.py` |
-| | System prompt, multi-turn history, stop reasons, stop sequences, extended thinking | `basic.py` | `options.py` |
+| | System prompt, multi-turn history, stop reasons, stop sequences, thinking effort | `basic.py` | `options.py` |
 | | Streaming and cancelling | `streaming.py` | `runner.py` (`stream_agent`) |
-| | Structured output (JSON schema, forced tool, validation retry) | `structured.py` | `structured.py` |
+| | Structured output (JSON schema, strict tool, validation retry) | `structured.py` | `structured.py` |
 | | Images and PDFs | `multimodal.py` | |
 | | Batches (half price, async) | `batches.py` | |
 | | Authentication | `config.py` | `credentials.py`, `options.py` (`sdk_env`) |

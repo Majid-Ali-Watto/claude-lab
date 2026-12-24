@@ -7,11 +7,12 @@ import sys
 import time
 from pathlib import Path
 
+import anthropic
 from pydantic import BaseModel
 
-from claude_lab.common.models import DEFAULT_MODEL
+from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
 from claude_lab.common.prompts import TRIAGE_PROMPT
-from claude_lab.common.safety import mask
+from claude_lab.common.safety import mask, redact, wrap_untrusted
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.config import Feature, get_settings
 from claude_lab.credentials import sync_awaitdecision_token, sync_token
@@ -83,19 +84,26 @@ def cmd_messages(a: argparse.Namespace) -> None:
                 client,
                 on_text=lambda t: print(t, end="", flush=True),
                 model=model,
-                max_tokens=400,
+                max_tokens=DEFAULT_MAX_TOKENS,
                 messages=[{"role": "user", "content": a.text}],
             )
         print()
         if result.message:
             ledger = UsageLedger([CallUsage.from_api(model, result.message.usage)])
+            if result.message.stop_reason != "end_turn":
+                emit(LoopEvent("note", f"the reply is not complete ({result.message.stop_reason})", True))
             emit(done_event(ledger, started))
         else:
             emit(LoopEvent("note", f"stream {'cancelled' if result.cancelled else 'broke'}; partial text kept", True))
     elif a.action == "extract":
         with progress.working():
             got = structured.extract_json_schema(
-                client, Ticket, f"<ticket>{a.text}</ticket>", system=TRIAGE_PROMPT.render(), model=model, on_event=emit
+                client,
+                Ticket,
+                wrap_untrusted("ticket", a.text),
+                system=TRIAGE_PROMPT.render(),
+                model=model,
+                on_event=emit,
             )
         show_json(got.value.model_dump_json(indent=2))
         emit(done_event(got.ledger, started, turns=got.attempts))
@@ -167,7 +175,8 @@ def cmd_sdk(a: argparse.Namespace) -> None:
     show_answer(result.raise_for_error().text)
 
 
-def cmd_evals(a: argparse.Namespace) -> None:
+def cmd_evals(a: argparse.Namespace) -> int:
+    """Exit code 1 when a case fails, so a script or CI can gate on it. The echo mock fails by design."""
     from claude_lab.evals import adapters
     from claude_lab.evals.runner import load_cases, run_evals
 
@@ -188,6 +197,8 @@ def cmd_evals(a: argparse.Namespace) -> None:
             r.error or "; ".join(g.detail for g in r.grades if not g.passed),
         )
     print(report.summary())
+    mock = a.backend == "messages" and get_settings().use_mock
+    return 1 if report.failures() and not mock else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -233,8 +244,10 @@ def main(argv: list[str] | None = None) -> int:
             settings.require(args.feature)
         if args.command == "evals" and args.backend is None:
             args.backend = "sdk" if settings.lab_feature is Feature.SDK else "messages"
-        args.run(args)
-    except LabError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        return args.run(args) or 0
+    except (LabError, anthropic.APIError) as exc:
+        print(redact(f"error: {exc}"), file=sys.stderr)
         return 1
-    return 0
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130

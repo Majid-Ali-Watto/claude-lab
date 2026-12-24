@@ -7,7 +7,6 @@ The token is never printed, only a masked form.
 
 import json
 import os
-import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,8 +58,9 @@ def upsert_env_var(env_path: Path, key: str, value: str) -> None:
             break
     else:
         lines.append(new_line)
+    env_path.touch(mode=0o600)
+    env_path.chmod(0o600)  # before the secret is written, not after
     env_path.write_text("\n".join(lines) + "\n")
-    env_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
 
 
 def sync_token(env_path: Path, credentials_path: Path | None = None) -> str:

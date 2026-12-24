@@ -60,6 +60,19 @@ async def test_sdk_chat_survives_a_failed_turn():
     assert out.count("error: boom") == 2
 
 
+async def test_sdk_chat_reports_a_turn_stopped_by_a_limit_and_a_rejected_model():
+    class Limited(FakeConversation):
+        async def stream(self, prompt):
+            yield AgentEvent("result", result=AgentResult(cost_usd=0.5, is_error=True, subtype="error_max_budget_usd"))
+
+        async def switch_model(self, model):
+            raise AgentRunError("unknown model")
+
+    out = []
+    total = await sdk_chat(Limited(), Progress(enabled=False), read=inputs("x", "/model nope"), out=out.append)
+    assert total == 0.5 and any("error_max_budget_usd" in o for o in out) and "error: unknown model" in out
+
+
 async def test_sdk_chat_ends_on_ctrl_d():
     chat = FakeConversation()
     await sdk_chat(chat, Progress(enabled=False), read=inputs("only"), out=lambda s: None)
@@ -130,6 +143,17 @@ async def test_conversation_reuses_one_client_across_messages(monkeypatch, sdk_s
     assert not client.connected
     assert [e.kind for e in first] == ["text", "tool_use", "result"] and second.text == "reply to two"
     assert chat.session_id == "s-1"
+
+
+async def test_conversation_cost_is_per_turn(monkeypatch, sdk_settings):
+    class RunningTotal(FakeClient):
+        async def receive_response(self):
+            yield result_message("ok", cost=0.01 * len(self.queries))  # the CLI reports the session total
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", RunningTotal)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        costs = [(await chat.ask(q)).cost_usd for q in ("one", "two", "three")]
+    assert costs == pytest.approx([0.01] * 3)
 
 
 def test_cli_needs_a_message_unless_chatting(capsys):

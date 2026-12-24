@@ -17,7 +17,7 @@ def get_client(settings: Settings | None = None) -> Client:
     settings.require(Feature.MESSAGES_API)
     if settings.use_mock:
         return MockAnthropic()
-    return anthropic.Anthropic(api_key=settings.api_key, max_retries=0, timeout=60.0)
+    return anthropic.Anthropic(api_key=settings.api_key, max_retries=0)
 
 
 def is_mock(client: Client) -> bool:

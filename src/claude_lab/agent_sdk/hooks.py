@@ -6,7 +6,7 @@ from typing import Any
 
 from claude_agent_sdk import HookMatcher
 
-from claude_lab.agent_sdk.policy import dangerous_bash_reason, is_secret_path
+from claude_lab.agent_sdk.policy import dangerous_bash_reason, glob_hits_secrets, is_secret_path
 from claude_lab.common.safety import redact
 
 
@@ -25,8 +25,10 @@ async def guard_tools(input_data: dict[str, Any], tool_use_id: str | None, conte
     tool, args = input_data.get("tool_name", ""), input_data.get("tool_input", {})
     if tool == "Bash" and (reason := dangerous_bash_reason(args.get("command", ""))):
         return _deny(f"Blocked: {reason}.")
-    if tool in ("Read", "Edit", "Write") and is_secret_path(args.get("file_path", "")):
+    if any(is_secret_path(args.get(key) or "") for key in ("file_path", "notebook_path", "path")):
         return _deny("Blocked: secrets file.")
+    if tool == "Grep" and glob_hits_secrets(args.get("glob") or ""):
+        return _deny("Blocked: this glob includes secrets files. Use a narrower one, such as *.py.")
     return {}
 
 

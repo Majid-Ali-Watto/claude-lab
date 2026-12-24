@@ -13,6 +13,10 @@ def test_ledger_totals_and_hit_ratio():
     assert ledger.cache_hit_ratio == 0.45 and ledger.cost_usd > 0
 
 
+def test_summary_of_a_model_without_a_price():
+    assert "cost unknown" in UsageLedger([CallUsage("claude-next", 5, 5)]).summary()
+
+
 def test_from_api_treats_none_as_zero():
     u = SimpleNamespace(input_tokens=5, output_tokens=2, cache_read_input_tokens=None, cache_creation_input_tokens=None)
     assert CallUsage.from_api(DEFAULT_MODEL, u).cache_read_tokens == 0

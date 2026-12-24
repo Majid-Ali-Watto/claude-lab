@@ -91,5 +91,7 @@ def load_cases(path: Path) -> list[EvalCase]:
             checks.append(not_contains(*row["not_contains"]))
         if row.get("max_chars"):
             checks.append(max_chars(row["max_chars"]))
+        if not checks:
+            raise ValueError(f"{path}: case {row['id']!r} has no checks, so it would always pass.")
         cases.append(EvalCase(row["id"], row["prompt"], tuple(checks), tuple(row.get("tags", []))))
     return cases

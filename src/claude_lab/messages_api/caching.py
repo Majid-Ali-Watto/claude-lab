@@ -1,4 +1,4 @@
-"""Prompt caching: pay a tenth of the input price for a prompt prefix that repeats.
+"""Prompt caching: pay a tenth of the input price or less for a prompt prefix that repeats.
 
 The cache works on prefixes in the order tools, system, messages. A cache_control marker
 caches everything up to and including its block, so put stable content first (instructions,
@@ -9,7 +9,7 @@ cached, and an entry expires after 5 minutes (or 1 hour with ttl="1h") unless it
 from dataclasses import dataclass
 from typing import Any
 
-from claude_lab.common.models import DEFAULT_MODEL, get_model
+from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, get_model
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.messages_api.basic import Reply, text_of
 from claude_lab.messages_api.client import Client
@@ -33,7 +33,7 @@ class CacheReport:
     read_tokens: int
     written_tokens: int
     uncached_tokens: int
-    saved_usd: float
+    saved_usd: float | None  # None for a model without a known price
 
     @property
     def hit(self) -> bool:
@@ -42,8 +42,11 @@ class CacheReport:
 
 def cache_report(usage: CallUsage) -> CacheReport:
     """What a call read from or wrote to the cache, and what the reads saved against full price."""
-    info = get_model(usage.model)
-    saved = usage.cache_read_tokens * (info.input_per_mtok - info.cache_read_per_mtok) / 1_000_000
+    try:
+        info = get_model(usage.model)
+        saved = usage.cache_read_tokens * (info.input_per_mtok - info.cache_read_per_mtok) / 1_000_000
+    except KeyError:
+        saved = None
     return CacheReport(usage.cache_read_tokens, usage.cache_write_tokens, usage.input_tokens, saved)
 
 
@@ -65,7 +68,7 @@ def ask_about_document(
     for question in questions:
         request = {
             "model": model,
-            "max_tokens": 512,
+            "max_tokens": DEFAULT_MAX_TOKENS,
             "system": system,
             "messages": [{"role": "user", "content": question}],  # the changing part comes last
         }
@@ -78,7 +81,8 @@ def ask_about_document(
             LoopEvent(
                 "note",
                 f"cache: read {report.read_tokens}, wrote {report.written_tokens}, "
-                f"uncached {report.uncached_tokens} tokens, saved ~${report.saved_usd:.4f}",
+                f"uncached {report.uncached_tokens} tokens"
+                + (f", saved ~${report.saved_usd:.4f}" if report.saved_usd is not None else ""),
             )
         )
         replies.append(Reply(text_of(message), message, usage, model))

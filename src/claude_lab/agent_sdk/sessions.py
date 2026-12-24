@@ -23,7 +23,7 @@ class Conversation:
     def __init__(self, config: AgentConfig, settings: Settings | None = None):
         self._client = ClaudeSDKClient(build_options(config, settings))
         self.session_id: str | None = None
-        self.last_user_message_id: str | None = None
+        self._cost_so_far = 0.0
 
     async def __aenter__(self) -> "Conversation":
         with sdk_errors():
@@ -44,6 +44,9 @@ class Conversation:
                 for event in translator.feed(message):
                     yield event
         self.session_id = translator.result.session_id or self.session_id
+        # The CLI reports the running total of the session; a result here is the cost of this turn only.
+        total = max(translator.result.cost_usd, self._cost_so_far)  # a crashed turn can report 0
+        translator.result.cost_usd, self._cost_so_far = total - self._cost_so_far, total
         yield AgentEvent("result", result=translator.result)
 
     async def ask(self, prompt: str) -> AgentResult:
@@ -56,7 +59,8 @@ class Conversation:
         await self._client.interrupt()
 
     async def switch_model(self, model: str) -> None:
-        await self._client.set_model(model)
+        with sdk_errors():
+            await self._client.set_model(model)
 
     async def rewind_files(self, user_message_id: str) -> None:
         """Restore files to how they were at that message. Needs AgentConfig(checkpoints=True)."""

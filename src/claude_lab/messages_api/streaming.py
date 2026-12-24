@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import anthropic
+import httpx2 as httpx
 from anthropic.types import Message
 
 from claude_lab.messages_api.client import Client
@@ -43,5 +44,7 @@ def stream_reply(
                 if should_stop and should_stop():
                     return StreamResult("".join(parts), None, cancelled=True)
             return StreamResult("".join(parts), stream.get_final_message())
-    except anthropic.APIConnectionError as exc:  # the part received so far is still useful
+    except (anthropic.APIError, httpx.TransportError) as exc:  # dropped connection, or an error event mid-stream
+        if not parts:
+            raise  # nothing to keep: a bad key or request must look like an error, not an empty reply
         return StreamResult("".join(parts), None, error=exc)

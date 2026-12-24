@@ -1,3 +1,7 @@
+import anthropic
+import httpx2 as httpx
+import pytest
+
 from claude_lab.messages_api.basic import Assistant, as_param, text_of
 from claude_lab.messages_api.mock import MockAnthropic, api_error, text_reply
 from claude_lab.messages_api.resilience import RetryPolicy
@@ -13,12 +17,31 @@ def test_history_grows_and_system_prompt_is_sent():
     assert mock.calls[0]["system"] == "Be brief." and len(bot.ledger.calls) == 2
 
 
-def test_stop_sequences_and_thinking_budget():
+def test_stop_sequences_and_effort():
     mock = MockAnthropic()
-    Assistant(mock, stop_sequences=["END"], thinking_budget=2000, max_tokens=500).ask("hi")
+    Assistant(mock, stop_sequences=["END"], effort="low").ask("hi")
     call = mock.calls[0]
-    assert call["stop_sequences"] == ["END"]
-    assert call["thinking"] == {"type": "enabled", "budget_tokens": 2000} and call["max_tokens"] > 2000
+    assert call["stop_sequences"] == ["END"] and call["output_config"] == {"effort": "low"}
+    assert "thinking" not in call  # a fixed budget is a 400 on every model in the catalog
+
+
+def test_follow_ups_read_the_conversation_from_the_cache():
+    mock = MockAnthropic()
+    bot = Assistant(mock)
+    bot.ask("one")
+    bot.ask("two")
+    assert "cache_control" not in mock.calls[0] and mock.calls[1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_failed_or_refused_continuation_leaves_the_history_unchanged():
+    cut = text_reply("part", stop_reason="max_tokens")
+    bot = Assistant(MockAnthropic(["ok", api_error(400), cut, text_reply("no", stop_reason="refusal")]))
+    bot.ask("fine")
+    before = list(bot.history)
+    with pytest.raises(anthropic.BadRequestError):
+        bot.ask("fails")
+    assert bot.history == before
+    assert bot.ask("long", auto_continue=1).refused and bot.history == before
 
 
 def test_auto_continue_joins_truncated_replies():
@@ -75,10 +98,15 @@ def test_streaming_can_be_cancelled_and_keeps_partial_text():
     assert out.cancelled and not out.complete and out.text == "one two "
 
 
-def test_streaming_keeps_partial_text_when_connection_drops():
-    import anthropic
-    import httpx2 as httpx
-
+@pytest.mark.parametrize(
+    "error",
+    [
+        anthropic.APIConnectionError(request=httpx.Request("POST", "https://x")),
+        httpx.RemoteProtocolError("peer closed connection"),
+        api_error(529),  # the API can also send an error event in the middle of a stream
+    ],
+)
+def test_streaming_keeps_partial_text_when_the_stream_breaks(error):
     class Broken:
         def __enter__(self):
             return self
@@ -89,7 +117,7 @@ def test_streaming_keeps_partial_text_when_connection_drops():
         @property
         def text_stream(self):
             yield "partial "
-            raise anthropic.APIConnectionError(request=httpx.Request("POST", "https://x"))
+            raise error
 
     class Client:
         class messages:
@@ -97,3 +125,8 @@ def test_streaming_keeps_partial_text_when_connection_drops():
 
     out = stream_reply(Client(), model="x")
     assert out.text == "partial " and out.error and not out.complete
+
+
+def test_streaming_error_before_any_text_is_raised():
+    with pytest.raises(anthropic.AuthenticationError):
+        stream_reply(MockAnthropic([api_error(401)]), model="x", max_tokens=5, messages=[])

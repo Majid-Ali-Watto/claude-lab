@@ -11,6 +11,7 @@ from typing import Any
 
 from claude_lab.messages_api.basic import text_of
 from claude_lab.messages_api.client import Client
+from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,7 @@ class BatchItem:
 class BatchReport:
     batch_id: str
     succeeded: dict[str, str] = field(default_factory=dict)  # custom_id -> text
-    failed: dict[str, str] = field(default_factory=dict)  # custom_id -> reason (errored, canceled, expired)
+    failed: dict[str, str] = field(default_factory=dict)  # custom_id -> reason (errored, expired, refusal...)
 
     @property
     def ok(self) -> bool:
@@ -45,10 +46,19 @@ def wait(
     poll_seconds: float = 30.0,
     timeout_seconds: float = 24 * 3600,
     sleep: Callable[[float], None] = time.sleep,
+    retry: RetryPolicy = DEFAULT_RETRY,
 ) -> None:
-    """Poll until the batch has ended. The sleep function is a parameter so tests do not wait."""
+    """Poll until the batch has ended. The sleep function is a parameter so tests do not wait.
+
+    A poll is retried: one network blip must not lose a batch that is already paid for.
+    """
+
+    def status() -> str:
+        poll = call_with_retry(lambda: client.messages.batches.retrieve(batch_id), retry, sleep=sleep)
+        return poll.processing_status
+
     waited = 0.0
-    while client.messages.batches.retrieve(batch_id).processing_status != "ended":
+    while status() != "ended":
         if waited >= timeout_seconds:
             client.messages.batches.cancel(batch_id)
             raise TimeoutError(f"Batch {batch_id} did not finish in {timeout_seconds}s and was canceled.")
@@ -60,7 +70,9 @@ def collect(client: Client, batch_id: str) -> BatchReport:
     report = BatchReport(batch_id)
     for entry in client.messages.batches.results(batch_id):
         result = entry.result
-        if result.type == "succeeded":
+        if result.type == "succeeded" and result.message.stop_reason not in ("end_turn", "stop_sequence"):
+            report.failed[entry.custom_id] = str(result.message.stop_reason)  # refused or cut off: not an answer
+        elif result.type == "succeeded":
             report.succeeded[entry.custom_id] = text_of(result.message)
         else:
             report.failed[entry.custom_id] = result.type

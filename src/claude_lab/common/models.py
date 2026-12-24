@@ -1,7 +1,7 @@
 """Model catalog, model selection and cost estimates.
 
-Prices are ILLUSTRATIVE placeholders in US dollars per million tokens. Check
-https://www.anthropic.com/pricing and edit CATALOG before trusting any cost figure.
+Prices are US dollars per million tokens as of December 2026. They change: check
+https://www.anthropic.com/pricing before trusting a cost figure.
 """
 
 from dataclasses import dataclass
@@ -21,24 +21,26 @@ class ModelInfo:
     tier: Tier
     input_per_mtok: float
     output_per_mtok: float
-    context_window: int = 200_000
+    cache_read_per_mtok: float
+    context_window: int = 1_000_000
+    long_prompt_multiplier: float = 1.0  # applied to every rate when the prompt is over LONG_PROMPT_TOKENS
 
-    # Cache reads cost a tenth of input; a 5-minute cache write costs 1.25x input.
-    @property
-    def cache_read_per_mtok(self) -> float:
-        return self.input_per_mtok * 0.10
-
+    # A 5-minute cache write costs 1.25x input.
     @property
     def cache_write_per_mtok(self) -> float:
         return self.input_per_mtok * 1.25
 
 
 CATALOG: dict[Tier, ModelInfo] = {
-    Tier.FAST: ModelInfo("claude-haiku-5-5", Tier.FAST, 1.0, 5.0),
-    Tier.BALANCED: ModelInfo("claude-sonnet-5-5", Tier.BALANCED, 3.0, 15.0),
-    Tier.CAPABLE: ModelInfo("claude-opus-5-5", Tier.CAPABLE, 5.0, 25.0),
-    Tier.FRONTIER: ModelInfo("claude-fable-5-2", Tier.FRONTIER, 15.0, 75.0),
+    Tier.FAST: ModelInfo("claude-haiku-5-5", Tier.FAST, 0.10, 0.50, 0.01, long_prompt_multiplier=5.0),
+    Tier.BALANCED: ModelInfo("claude-sonnet-5-5", Tier.BALANCED, 2.0, 10.0, 0.10),
+    Tier.CAPABLE: ModelInfo("claude-opus-5-5", Tier.CAPABLE, 4.0, 20.0, 0.20),
+    Tier.FRONTIER: ModelInfo("claude-fable-5-2", Tier.FRONTIER, 8.0, 40.0, 0.20),
 }
+LONG_PROMPT_TOKENS = 100_000
+# Thinking counts toward max_tokens and these models think by default, so a small cap can cut a reply
+# off before any text. It is only a ceiling: unused tokens cost nothing.
+DEFAULT_MAX_TOKENS = 16_000
 DEFAULT_MODEL = CATALOG[Tier.FAST].id  # cheapest, so a lab run costs cents
 
 
@@ -88,9 +90,14 @@ def estimate_cost(
 ) -> float:
     """Cost of one call in dollars. input_tokens excludes cached tokens, as the API reports them."""
     m = get_model(model_id)
+    long_prompt = input_tokens + cache_read_tokens + cache_write_tokens > LONG_PROMPT_TOKENS
     return (
-        input_tokens * m.input_per_mtok
-        + output_tokens * m.output_per_mtok
-        + cache_read_tokens * m.cache_read_per_mtok
-        + cache_write_tokens * m.cache_write_per_mtok
-    ) / 1_000_000
+        (m.long_prompt_multiplier if long_prompt else 1.0)
+        * (
+            input_tokens * m.input_per_mtok
+            + output_tokens * m.output_per_mtok
+            + cache_read_tokens * m.cache_read_per_mtok
+            + cache_write_tokens * m.cache_write_per_mtok
+        )
+        / 1_000_000
+    )

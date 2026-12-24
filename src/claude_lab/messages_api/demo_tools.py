@@ -26,9 +26,11 @@ def safe_eval(expression: str) -> float:
         if isinstance(node, ast.Constant) and isinstance(node.value, int | float):
             return node.value
         if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
-            if isinstance(node.op, ast.Pow) and walk(node.right) > 100:
-                raise ValueError("exponent too large")
-            return _OPS[type(node.op)](walk(node.left), walk(node.right))
+            left, right = walk(node.left), walk(node.right)
+            # Both are capped: nested powers such as ((9**99)**99)**99 would never finish.
+            if isinstance(node.op, ast.Pow) and (right > 100 or abs(left) > 1_000_000):
+                raise ValueError("power too large")
+            return _OPS[type(node.op)](left, right)
         if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
             return _OPS[type(node.op)](walk(node.operand))
         raise ValueError("only numbers and + - * / ** are allowed")

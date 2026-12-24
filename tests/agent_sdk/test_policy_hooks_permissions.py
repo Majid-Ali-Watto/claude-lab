@@ -19,6 +19,10 @@ from claude_lab.agent_sdk.policy import dangerous_bash_reason, is_secret_path, i
         "sudo apt install x",
         "cat .env",
         "cat ~/.claude/.credentials.json",
+        "rm -rf /*",
+        "rm -rf ~/",
+        'cat ".env"',
+        "cat<.env;ls",
     ],
 )
 def test_dangerous_commands(cmd):
@@ -42,6 +46,19 @@ async def test_guard_hook_denies_and_allows():
     assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert await guard_tools({"tool_name": "Read", "tool_input": {"file_path": "/x/.env"}}, None, None)
     assert await guard_tools({"tool_name": "Bash", "tool_input": {"command": "ls"}}, None, None) == {}
+
+
+@pytest.mark.parametrize(
+    "tool_input",
+    [{"path": "/x/.env"}, {"glob": ".env*"}, {"glob": "*"}, {"glob": "**/*.{py,env}"}, {"glob": "**/.*"}],
+)
+async def test_grep_cannot_read_secrets(tool_input):
+    assert await guard_tools({"tool_name": "Grep", "tool_input": {"pattern": "KEY", **tool_input}}, None, None)
+
+
+@pytest.mark.parametrize("tool_input", [{}, {"path": "src"}, {"glob": "*.py"}, {"glob": "src/**/*.{ts,tsx}"}])
+async def test_ordinary_grep_passes(tool_input):
+    assert await guard_tools({"tool_name": "Grep", "tool_input": {"pattern": "x", **tool_input}}, None, None) == {}
 
 
 async def test_audit_log_redacts():

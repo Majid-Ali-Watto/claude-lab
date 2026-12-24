@@ -2,7 +2,8 @@
 
 Two ways, both with validation and a feedback retry:
   extract_json_schema  the model is constrained to a JSON schema (output_config.format)
-  extract_with_tool    the model must call a tool whose input is the schema (works everywhere)
+  extract_with_tool    the model is told to call a strict tool whose input is the schema
+                       (not forced with tool_choice: Sonnet, Opus and Fable answer that with a 400)
 A constrained reply is still checked, because a schema fixes the shape, not the meaning.
 """
 
@@ -11,34 +12,17 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from anthropic import transform_schema
 from anthropic.types import Message
 from pydantic import BaseModel, ValidationError
 
-from claude_lab.common.models import DEFAULT_MODEL
+from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.errors import ValidationFailedError
 from claude_lab.messages_api.basic import as_param, text_of
 from claude_lab.messages_api.client import Client
 from claude_lab.messages_api.events import Emit, LoopEvent, no_emit, retry_notifier
 from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
-
-
-def strict_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """The model's JSON schema with additionalProperties=false on every object, as structured output needs."""
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            if node.get("type") == "object":
-                node.setdefault("additionalProperties", False)
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v)
-
-    schema = model.model_json_schema()
-    walk(schema)
-    return schema
 
 
 @dataclass
@@ -73,7 +57,7 @@ def _extract[M: BaseModel](
             raw = read(message)
             value = cls.model_validate_json(raw) if isinstance(raw, str) else cls.model_validate(raw)
             return Extracted(value, attempt, ledger)
-        except (ValidationError, ValueError, StopIteration) as exc:
+        except (ValidationError, ValueError) as exc:
             error = str(exc)
             emit(LoopEvent("note", f"validation failed, sending the error back: {' '.join(error.split())[:120]}", True))
             messages = [*messages, *feedback(message, error)]  # show the model what was wrong
@@ -87,7 +71,7 @@ def extract_json_schema[M: BaseModel](
     *,
     system: str | None = None,
     model: str = DEFAULT_MODEL,
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     max_attempts: int = 3,
     retry: RetryPolicy = DEFAULT_RETRY,
     on_event: Emit = no_emit,
@@ -96,7 +80,7 @@ def extract_json_schema[M: BaseModel](
         "model": model,
         "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": prompt}],
-        "output_config": {"format": {"type": "json_schema", "schema": strict_schema(cls)}},
+        "output_config": {"format": {"type": "json_schema", "schema": transform_schema(cls)}},
     }
     if system:
         request["system"] = system
@@ -117,7 +101,7 @@ def extract_with_tool[M: BaseModel](
     *,
     system: str | None = None,
     model: str = DEFAULT_MODEL,
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     max_attempts: int = 3,
     retry: RetryPolicy = DEFAULT_RETRY,
     on_event: Emit = no_emit,
@@ -128,20 +112,29 @@ def extract_with_tool[M: BaseModel](
         "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": prompt}],
         "tools": [
-            {"name": tool_name, "description": f"Record the {cls.__name__}.", "input_schema": strict_schema(cls)}
+            {
+                "name": tool_name,
+                "description": f"Record the {cls.__name__}.",
+                "input_schema": transform_schema(cls),
+                "strict": True,
+            }
         ],
-        "tool_choice": {"type": "tool", "name": tool_name},  # forced: the reply is always a tool call
+        "system": "\n\n".join(filter(None, [system, f"Always answer by calling the {tool_name} tool once."])),
     }
-    if system:
-        request["system"] = system
 
     def read(message: Message) -> dict:
-        return next(b.input for b in message.content if b.type == "tool_use")
+        call = next((b for b in message.content if b.type == "tool_use"), None)
+        if call is None:
+            raise ValueError(f"the {tool_name} tool was not called")
+        return call.input
 
     def feedback(message: Message, error: str) -> list[dict[str, Any]]:
-        tool_use = next(b for b in message.content if b.type == "tool_use")
-        result = {"type": "tool_result", "tool_use_id": tool_use.id, "is_error": True, "content": f"Invalid: {error}"}
-        return [as_param(message), {"role": "user", "content": [result]}]
+        results = [
+            {"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": f"Invalid: {error}"}
+            for b in message.content
+            if b.type == "tool_use"
+        ]  # every call needs a result
+        return [as_param(message), {"role": "user", "content": results or f"That failed: {error}"}]
 
     return _extract(client, cls, request, read, feedback, max_attempts, retry, on_event)
 

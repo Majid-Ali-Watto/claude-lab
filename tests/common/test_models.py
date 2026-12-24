@@ -19,11 +19,18 @@ def test_budget_forces_a_cheaper_tier():
     assert select_model(task).tier is Tier.FAST
 
 
-def test_cost_counts_cache_reads_at_a_tenth_and_writes_at_one_and_a_quarter():
+def test_cost_counts_cache_reads_and_writes_at_their_own_price():
     m = CATALOG[Tier.BALANCED]
     base = estimate_cost(m.id, 1_000_000, 0)
-    assert estimate_cost(m.id, 0, 0, cache_read_tokens=1_000_000) == pytest.approx(base * 0.1)
+    assert estimate_cost(m.id, 0, 0, cache_read_tokens=1_000_000) == pytest.approx(m.cache_read_per_mtok)
     assert estimate_cost(m.id, 0, 0, cache_write_tokens=1_000_000) == pytest.approx(base * 1.25)
+
+
+def test_haiku_prompts_over_100k_tokens_cost_five_times_as_much():
+    haiku = CATALOG[Tier.FAST].id
+    assert estimate_cost(haiku, 100_000, 0) == pytest.approx(0.01)
+    assert estimate_cost(haiku, 200_000, 0) == pytest.approx(0.10)
+    assert estimate_cost(haiku, 1_000, 0, cache_read_tokens=199_000) == pytest.approx(0.0005 + 0.00995)
 
 
 def test_unknown_model():

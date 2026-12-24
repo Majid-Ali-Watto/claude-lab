@@ -3,7 +3,8 @@
 from collections.abc import Callable
 from typing import Any
 
-from claude_lab.common.models import DEFAULT_MODEL
+from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
+from claude_lab.errors import UnusableReplyError
 from claude_lab.messages_api.basic import text_of
 from claude_lab.messages_api.client import Client
 from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
@@ -18,7 +19,7 @@ def count_tokens(client: Client, *, model: str, messages: Messages, system: Any 
         kwargs["system"] = system
     if tools:
         kwargs["tools"] = tools
-    return client.messages.count_tokens(**kwargs).input_tokens
+    return call_with_retry(lambda: client.messages.count_tokens(**kwargs), DEFAULT_RETRY).input_tokens
 
 
 def split_turns(messages: Messages) -> list[Messages]:
@@ -37,12 +38,27 @@ def split_turns(messages: Messages) -> list[Messages]:
     return turns
 
 
+def drop_thinking(messages: Messages) -> Messages:
+    """Remove thinking blocks. They are only valid after the exact messages that preceded them, so a
+    history whose start was cut or replaced must not send them back (the API can answer 400)."""
+    out = []
+    for m in messages:
+        if isinstance(m["content"], list):
+            content = [b for b in m["content"] if b.get("type") not in ("thinking", "redacted_thinking")]
+            if not content:
+                continue
+            m = {**m, "content": content}
+        out.append(m)
+    return out
+
+
 def fit_history(messages: Messages, budget: int, count: Callable[[Messages], int]) -> Messages:
     """Drop the oldest turns until the history fits the token budget. The newest turn always stays."""
     turns = split_turns(messages)
     while len(turns) > 1 and count([m for t in turns for m in t]) > budget:
         turns.pop(0)
-    return [m for t in turns for m in t]
+    kept = [m for t in turns for m in t]
+    return kept if len(kept) == len(messages) else drop_thinking(kept)
 
 
 def compact(
@@ -53,19 +69,25 @@ def compact(
     keep_last_turns: int = 2,
     retry: RetryPolicy = DEFAULT_RETRY,
 ) -> Messages:
-    """Replace old turns with a model-written summary and keep the recent turns word for word."""
+    """Replace old turns with a model-written summary and keep the recent turns word for word.
+
+    Raises UnusableReplyError instead of dropping history for a refused, cut off or empty summary.
+    """
     turns = split_turns(messages)
     if len(turns) <= keep_last_turns:
         return messages
-    old = [m for t in turns[:-keep_last_turns] for m in t]
-    recent = [m for t in turns[-keep_last_turns:] for m in t]
+    old = drop_thinking([m for t in turns[:-keep_last_turns] for m in t])
+    recent = drop_thinking([m for t in turns[-keep_last_turns:] for m in t])
     request = {
         "model": model,
-        "max_tokens": 800,
+        "max_tokens": DEFAULT_MAX_TOKENS,
         "system": "Summarize the conversation for your own later use. Keep decisions, facts, names, open tasks.",
         "messages": [*old, {"role": "user", "content": "Write the summary now."}],
     }
-    summary = text_of(call_with_retry(lambda: client.messages.create(**request), retry))
+    message = call_with_retry(lambda: client.messages.create(**request), retry)
+    summary = text_of(message)
+    if message.stop_reason != "end_turn" or not summary.strip():
+        raise UnusableReplyError(f"No usable summary (stop reason {message.stop_reason}); the history was kept.")
     return [
         {
             "role": "user",

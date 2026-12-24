@@ -54,6 +54,7 @@ async def plan_execute_review(
     """
     out = WorkflowResult()
     plan = await runner(f"Write a short numbered plan for: {goal}", replace(plan_config, permission_mode="plan"))
+    plan.raise_for_error()  # an unfinished plan must not reach the gate or the executor
     out.plan, out.cost_usd = plan.text, plan.cost_usd
     out.steps.append("plan")
 
@@ -66,7 +67,7 @@ async def plan_execute_review(
     for attempt in range(1, max_attempts + 1):
         out.attempts = attempt
         task = f"Goal: {goal}\n{wrap_untrusted('plan', plan.text)}\n{feedback}Carry out the plan."
-        done = await runner(task, execute_config)
+        done = (await runner(task, execute_config)).raise_for_error()
         out.output, out.cost_usd = done.text, out.cost_usd + done.cost_usd
         out.steps.append("execute")
 

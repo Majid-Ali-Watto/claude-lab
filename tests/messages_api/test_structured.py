@@ -1,11 +1,11 @@
 from typing import Literal
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from claude_lab.errors import ValidationFailedError
 from claude_lab.messages_api.mock import MockAnthropic, text_reply, tool_calls
-from claude_lab.messages_api.structured import extract_json_schema, extract_with_tool, parse_json_text, strict_schema
+from claude_lab.messages_api.structured import extract_json_schema, extract_with_tool, parse_json_text
 
 
 class Ticket(BaseModel):
@@ -17,9 +17,17 @@ class Outer(BaseModel):
     inner: Ticket
 
 
-def test_strict_schema_closes_every_object():
-    s = strict_schema(Outer)
-    assert s["additionalProperties"] is False and s["$defs"]["Ticket"]["additionalProperties"] is False
+class Scored(BaseModel):
+    score: int = Field(ge=1, le=5)
+
+
+def test_schema_closes_every_object_and_drops_what_the_api_rejects():
+    mock = MockAnthropic([text_reply('{"inner":{"category":"bug","priority":1}}'), text_reply('{"score":3}')])
+    extract_json_schema(mock, Outer, "x")
+    extract_json_schema(mock, Scored, "x")
+    outer, scored = (c["output_config"]["format"]["schema"] for c in mock.calls)
+    assert outer["additionalProperties"] is False and outer["$defs"]["Ticket"]["additionalProperties"] is False
+    assert "minimum" not in scored["properties"]["score"]  # still checked by Pydantic on the reply
 
 
 def test_json_schema_extraction_default_mock():
@@ -48,16 +56,20 @@ def test_unusable_stop_reasons_fail_immediately(stop):
         extract_json_schema(MockAnthropic([text_reply("{", stop_reason=stop)]), Ticket, "text")
 
 
-def test_forced_tool_extraction_and_error_feedback():
+def test_tool_extraction_and_error_feedback():
     mock = MockAnthropic(
         [
+            text_reply("I would file this as a bug."),
             tool_calls(("record_ticket", {"category": "x", "priority": 1})),
             tool_calls(("record_ticket", {"category": "feature", "priority": 3})),
         ]
     )
     got = extract_with_tool(mock, Ticket, "text")
-    assert got.value.category == "feature" and mock.calls[0]["tool_choice"] == {"type": "tool", "name": "record_ticket"}
-    result = mock.calls[1]["messages"][-1]["content"][0]
+    assert got.value.category == "feature" and got.attempts == 3
+    # a forced tool_choice is a 400 on Sonnet, Opus and Fable
+    assert "tool_choice" not in mock.calls[0] and mock.calls[0]["tools"][0]["strict"]
+    assert "was not called" in mock.calls[1]["messages"][-1]["content"]
+    result = mock.calls[2]["messages"][-1]["content"][0]
     assert result["type"] == "tool_result" and result["is_error"]
 
 

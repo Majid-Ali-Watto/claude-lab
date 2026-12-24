@@ -16,7 +16,7 @@ make install
 cp .env.example .env          # then edit LAB_FEATURE
 make sync-token               # copies your Claude login token into .env (for the SDK)
 make sync-awaitdecision-token # copies the AwaitDecision token into .env (only for `sdk decisions`)
-make check                    # ruff + 179 offline tests
+make check                    # ruff + the offline tests
 uv run claude-lab info        # shows what is active
 ```
 
@@ -80,4 +80,4 @@ docs/ccdv-f-topics.md                    exam topic -> file map
 - **One factory per backend.** `messages_api.client.get_client()` picks real or mock; `agent_sdk.options.build_options()` builds every SDK run. Nothing else creates clients.
 - **The mock returns real `anthropic` objects**, so tests follow the same code paths as production.
 - **Safe by default.** The SDK runs in `dontAsk` mode with a turn and budget cap. Tool output is labelled as data, redacted and truncated. Write tools need approval.
-- **Costs are visible.** Every call lands in a `UsageLedger`. Prices in `common/models.py` are placeholders: check anthropic.com/pricing.
+- **Costs are visible.** Every call lands in a `UsageLedger`. Prices in `common/models.py` are from December 2026: check anthropic.com/pricing.

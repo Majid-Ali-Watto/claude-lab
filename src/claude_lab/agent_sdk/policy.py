@@ -1,10 +1,15 @@
-"""Pure safety rules shared by hooks and permission callbacks (no SDK imports, easy to test)."""
+"""Pure safety rules shared by hooks and permission callbacks (no SDK imports, easy to test).
+
+The Bash patterns catch mistakes, not an attacker: a shell has endless ways to spell a command. The real
+limits are the tools left out of allowed_tools and, for untrusted work, an OS sandbox.
+"""
 
 import re
+from fnmatch import fnmatch
 from pathlib import Path
 
 _DANGEROUS_BASH = [
-    (r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/|~|\$HOME)(\s|$)", "recursive delete of a root or home folder"),
+    (r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/|~|\$HOME)/?\*?(\s|$)", "recursive delete of a root or home folder"),
     (r"\bgit\s+push\b.*(--force\b|\s-f\b)", "force push"),
     (r"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b", "piping a download into a shell"),
     (r"\bchmod\s+-R\s+777\b", "world-writable permissions"),
@@ -13,18 +18,28 @@ _DANGEROUS_BASH = [
 ]
 _SECRET_PATHS = re.compile(r"(^|/)(\.env(\.[\w.-]+)?|\.credentials\.json|id_(rsa|ed25519)|\.netrc|\.pgpass)$")
 
+_SECRET_NAMES = (".env", ".env.local", ".credentials.json", "id_rsa", "id_ed25519", ".netrc", ".pgpass")
+
 
 def dangerous_bash_reason(command: str) -> str | None:
     for pattern, reason in _DANGEROUS_BASH:
         if re.search(pattern, command):
             return reason
-    if any(_SECRET_PATHS.search(token) for token in re.split(r"\s+", command)):
+    if any(_SECRET_PATHS.search(token) for token in re.split(r"[\s\"'`;|&<>()=]+", command)):
         return "touches a secrets file"
     return None
 
 
 def is_secret_path(path: str) -> bool:
     return bool(_SECRET_PATHS.search(path))
+
+
+def glob_hits_secrets(glob: str) -> bool:
+    """True if a Grep file filter would include a secrets file. A filter overrides .gitignore, so even "*" does."""
+    if braces := re.search(r"\{([^{}]*)\}", glob):
+        return any(glob_hits_secrets(glob[: braces.start()] + p + glob[braces.end() :]) for p in braces[1].split(","))
+    name = glob.rsplit("/", 1)[-1]
+    return any(fnmatch(secret, name) for secret in _SECRET_NAMES)
 
 
 def is_within(path: str | Path, root: Path) -> bool:

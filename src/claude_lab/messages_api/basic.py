@@ -6,7 +6,7 @@ from typing import Any
 
 from anthropic.types import Message
 
-from claude_lab.common.models import DEFAULT_MODEL
+from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
 from claude_lab.common.prompts import SystemPrompt
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.messages_api.client import Client
@@ -55,8 +55,8 @@ class Assistant:
     client: Client
     model: str = DEFAULT_MODEL
     system: str | SystemPrompt | None = None
-    max_tokens: int = 1024
-    thinking_budget: int | None = None  # tokens the model may spend reasoning first; None turns it off
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    effort: str | None = None  # how much to think: low, medium, high, xhigh, max; None is the model's default
     stop_sequences: list[str] | None = None
     fallback_models: tuple[str, ...] = ()
     retry: RetryPolicy = field(default_factory=RetryPolicy)
@@ -70,28 +70,36 @@ class Assistant:
             req["system"] = self.system.render() if isinstance(self.system, SystemPrompt) else self.system
         if self.stop_sequences:
             req["stop_sequences"] = self.stop_sequences
-        if self.thinking_budget:
-            req["thinking"] = {"type": "enabled", "budget_tokens": self.thinking_budget}
-            req["max_tokens"] = max(self.max_tokens, self.thinking_budget + 1024)  # must exceed the budget
+        if self.effort:  # current models think adaptively; a fixed budget_tokens is a 400
+            req["output_config"] = {"effort": self.effort}
+        if len(messages) > 1:  # a follow-up resends the conversation: read the repeated part from the cache
+            req["cache_control"] = {"type": "ephemeral"}
         return req
 
     def ask(self, content: str | list[dict[str, Any]], *, auto_continue: int = 0) -> Reply:
-        """Send one user turn. With auto_continue=N a reply cut off by max_tokens is continued up to N times."""
+        """Send one user turn. With auto_continue=N a reply cut off by max_tokens is continued up to N times.
+
+        A turn that fails or is refused, also while continuing, leaves the history as it was before.
+        """
+        mark = len(self.history)
         self.history.append({"role": "user", "content": content})
-        reply = self._call()
-        if reply.refused:  # drop the turn so a refusal does not poison the conversation
-            self.history.pop()
-            self.history.pop()
+        try:
+            reply = self._call()
+            text = reply.text
+            for _ in range(auto_continue):
+                if not reply.truncated:
+                    break
+                self.on_event(LoopEvent("note", "reply cut off at max_tokens, asking it to continue"))
+                self.history.append({"role": "user", "content": "Continue exactly where you stopped."})
+                reply = self._call()
+                text += reply.text
+        except BaseException:
+            del self.history[mark:]
+            raise
+        if reply.refused:
+            del self.history[mark:]
             self.on_event(LoopEvent("note", "the model refused; this turn was dropped from the history", True))
             return reply
-        text = reply.text
-        for _ in range(auto_continue):
-            if not reply.truncated:
-                break
-            self.on_event(LoopEvent("note", "reply cut off at max_tokens, asking it to continue"))
-            self.history.append({"role": "user", "content": "Continue exactly where you stopped."})
-            reply = self._call()
-            text += reply.text
         if reply.truncated:
             self.on_event(
                 LoopEvent("note", f"reply cut off ({reply.stop_reason}); raise max_tokens or use auto_continue")
