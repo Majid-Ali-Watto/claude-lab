@@ -11,7 +11,7 @@ MSG = env LAB_FEATURE=messages_api $(LAB)
 need_q = @test -n "$$Q" || { echo 'Missing message. Use: make $@ Q="your message"'; exit 2; }
 
 .DEFAULT_GOAL := help
-.PHONY: menu help install lint test check info sync-token sync-awaitdecision-token \
+.PHONY: menu help install lint test check info model mode sync-token sync-awaitdecision-token \
         sdk-ask sdk-chat sdk-subagents sdk-decisions \
         messages-ask messages-chat messages-stream messages-extract messages-tools messages-cache \
         evals evals-sdk
@@ -34,8 +34,14 @@ test: ## offline tests (no network, no key)
 
 check: lint test ## lint + tests
 
-info: ## show the active feature, key and token state
+info: ## show the active feature, model, mode, key and token state
 	$(LAB) info
+
+model: ## pick the default model from a list (or: make model M=opus)
+	$(LAB) model $(M)
+
+mode: ## pick what needs your approval (or: make mode M=edit)
+	$(LAB) mode $(M)
 
 sync-token: ## copy the Claude login token into .env (for the SDK)
 	$(LAB) sync-token

@@ -23,6 +23,7 @@ uv run claude-lab info        # shows what is active
 | `.env` variable | Meaning |
 |---|---|
 | `LAB_FEATURE` | `messages_api` (default) or `sdk`. The other module refuses to run. |
+| `LAB_MODEL`, `LAB_MODE` | Default model and approval mode. Change them with `make model` and `make mode`. |
 | `ANTHROPIC_API_KEY` | Pay-as-you-go API key. Empty means the Messages API uses the mock. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Subscription token for the SDK. `make sync-token` reads it from `~/.claude/.credentials.json`. |
 
@@ -54,15 +55,31 @@ The same commands without make: `uv run claude-lab messages ask "..."`, `uv run 
 
 `make menu` (or `claude-lab` with no arguments) shows a numbered list of everything and returns to it after each command.
 
-In a terminal the chats have a spinner, a boxed header, answers rendered as Markdown, and an input line with history (arrow keys), Tab completion of `/commands` and model ids, a status bar (model, turns, cost) and Alt+Enter for a new line. Piped or redirected, the output is plain text; `NO_COLOR=1` turns colors off.
+### Model and approvals
 
-Both modules print live progress (turns, tool calls, retries, tokens, cost) to stderr and only the answer to stdout. Use `-q` to hide progress and `--model <id>` to pick a model. In `messages chat` the demo tools are available and a failed turn does not end the chat.
+| | In a chat | For one command | As the default |
+|---|---|---|---|
+| Model | `/model` (list) or `/model opus` | `--model opus` | `make model` |
+| Mode | Shift+Tab, `/mode` (list) or `/mode edit` | `--mode edit` | `make mode` |
+
+| Mode | File edits | Shell and other tools |
+|---|---|---|
+| `read-only` | refused | refused |
+| `ask` (default) | shows the diff and asks | shows the command and asks |
+| `edit` | go through | asks |
+
+A question can be answered with yes, yes for the rest of the session, or no (Esc). Without a terminal nobody can answer, so what needs a yes is refused. Reading files and harmless shell commands such as `ls` never ask. In every mode secrets files, file edits outside the current folder and dangerous commands stay blocked.
+
+In a terminal the chats have a spinner, a boxed header, answers rendered as Markdown, and an input line with history (arrow keys), a menu when you type `/`, a status bar (model, mode, turns, cost) and Alt+Enter for a new line. Piped or redirected, the output is plain text; `NO_COLOR=1` turns colors off.
+
+Both modules print live progress (turns, tool calls, retries, tokens, cost) to stderr and only the answer to stdout. Use `-q` to hide progress. In `messages chat` the demo tools are available and a failed turn does not end the chat.
 
 ## Layout
 
 ```
 src/claude_lab/
   config.py, credentials.py, errors.py   settings, feature flag, token sync
+  approvals.py                           modes and the "may this run?" decision, for both modules
   cli.py                                 `claude-lab` command
   common/        models + cost, usage ledger, prompts, safety (redaction, untrusted data)
   messages_api/  client + mock, basic, streaming, structured, tools, caching,
@@ -79,5 +96,5 @@ docs/ccdv-f-topics.md                    exam topic -> file map
 
 - **One factory per backend.** `messages_api.client.get_client()` picks real or mock; `agent_sdk.options.build_options()` builds every SDK run. Nothing else creates clients.
 - **The mock returns real `anthropic` objects**, so tests follow the same code paths as production.
-- **Safe by default.** The SDK runs in `dontAsk` mode with a turn and budget cap. Tool output is labelled as data, redacted and truncated. Write tools need approval.
+- **Safe by default.** The CLI asks before anything changes, and SDK code gets `dontAsk` unless it says otherwise, with a turn and budget cap. Tool output is labelled as data, redacted and truncated.
 - **Costs are visible.** Every call lands in a `UsageLedger`. Prices in `common/models.py` are from December 2026: check anthropic.com/pricing.

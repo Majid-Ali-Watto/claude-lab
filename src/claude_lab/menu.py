@@ -34,6 +34,8 @@ ENTRIES = (
     Entry("Messages API", "Extract a ticket as JSON", ("messages", "extract"), Feature.MESSAGES_API, "Ticket text"),
     Entry("Messages API", "Tool-use loop", ("messages", "tools"), Feature.MESSAGES_API, "Question"),
     Entry("Messages API", "Prompt caching demo", ("messages", "cache"), Feature.MESSAGES_API, "Document text"),
+    Entry("Setup", "Change the default model", ("model",)),
+    Entry("Setup", "Change the default mode (what needs approval)", ("mode",)),
     Entry("Setup", "Show settings", ("info",)),
     Entry("Setup", "Run the smoke evals", ("evals",)),
     Entry("Setup", "Copy the Claude login token into .env", ("sync-token",)),
@@ -47,7 +49,8 @@ def render(console: Console) -> None:
     for i, e in enumerate(ENTRIES, 1):
         table.add_row(f"[bold cyan]{e.group}[/]" if e.group != last else "", f"[cyan]{i}[/]", e.label)
         last = e.group
-    console.print(Rule("claude-lab", style="cyan"))
+    s = get_settings()
+    console.print(Rule(f"claude-lab · {s.lab_model} · {s.lab_mode} mode", style="cyan"))
     console.print(table)
 
 

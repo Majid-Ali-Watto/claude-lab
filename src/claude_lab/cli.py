@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import os
 import shutil
 import sys
 import time
@@ -10,15 +11,26 @@ from pathlib import Path
 import anthropic
 from pydantic import BaseModel
 
-from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
+from claude_lab.approvals import Approvals, Mode
+from claude_lab.common.models import DEFAULT_MAX_TOKENS, resolve_model
 from claude_lab.common.prompts import TRIAGE_PROMPT
 from claude_lab.common.safety import mask, redact, wrap_untrusted
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.config import Feature, get_settings
-from claude_lab.credentials import sync_awaitdecision_token, sync_token
+from claude_lab.credentials import sync_awaitdecision_token, sync_token, upsert_env_var
 from claude_lab.errors import LabError
 from claude_lab.progress import Progress
-from claude_lab.ui import ChatStatus, is_tty, show_answer, show_json, show_table
+from claude_lab.ui import (
+    MODE_OPTIONS,
+    MODEL_OPTIONS,
+    ChatStatus,
+    ask_approval,
+    is_tty,
+    pick,
+    show_answer,
+    show_json,
+    show_table,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,11 +47,44 @@ def cmd_info(_: argparse.Namespace) -> None:
         "claude-lab",
         [
             ("LAB_FEATURE", s.lab_feature.value),
+            ("Model", f"{resolve_model(s.lab_model)} (change: claude-lab model)"),
+            ("Mode", f"{s.lab_mode}, {s.lab_mode.about} (change: claude-lab mode)"),
             ("Messages API", "mock (no ANTHROPIC_API_KEY)" if s.use_mock else "real, key " + mask(s.api_key)),
             ("SDK token", mask(s.sdk_token) if s.sdk_token else "not set (run: make sync-token)"),
             ("claude CLI", shutil.which("claude") or "not found"),
         ],
     )
+
+
+def _save_default(key: str, value: str) -> None:
+    upsert_env_var(ROOT / ".env", key, value)
+    os.environ[key] = value  # the menu keeps running, maybe from another folder than the one with .env
+    get_settings.cache_clear()
+
+
+def cmd_model(a: argparse.Namespace) -> None:
+    current = resolve_model(get_settings().lab_model)
+    model = resolve_model(a.name) if a.name else pick("Default model", MODEL_OPTIONS, current)
+    if model:
+        _save_default("LAB_MODEL", model)
+    print(f"default model: {model or current}")
+
+
+def cmd_mode(a: argparse.Namespace) -> None:
+    current = get_settings().lab_mode
+    mode = a.name or pick("Default mode", MODE_OPTIONS, current)
+    if mode:
+        _save_default("LAB_MODE", mode)
+    mode = mode or current
+    print(f"default mode: {mode} ({mode.about})")
+
+
+def _approvals(a: argparse.Namespace, progress: Progress) -> Approvals:
+    def ask(tool, args, is_edit):
+        with progress.paused():
+            return ask_approval(tool, args, is_edit)
+
+    return Approvals(a.mode or get_settings().lab_mode, ask if is_tty() else None)
 
 
 def cmd_sync_token(_: argparse.Namespace) -> None:
@@ -60,7 +105,8 @@ def cmd_messages(a: argparse.Namespace) -> None:
     client = client_mod.get_client()
     progress = Progress(enabled=not a.quiet)
     emit = progress.loop_event
-    model = a.model or DEFAULT_MODEL
+    model = resolve_model(a.model or get_settings().lab_model)
+    approvals = _approvals(a, progress)
     emit(LoopEvent("start", f"Messages API ({'mock' if client_mod.is_mock(client) else 'real'}), model {model}"))
     registry = tools.ToolRegistry(demo_tools.build_demo_tools())
     started = time.monotonic()
@@ -68,8 +114,8 @@ def cmd_messages(a: argparse.Namespace) -> None:
     if a.action == "chat":
         from claude_lab.chat import messages_chat
 
-        status = ChatStatus(model)
-        progress.banner("claude-lab · Messages API chat", tools=", ".join(registry.names()), model=model)
+        status = ChatStatus(model, approvals=approvals)
+        progress.banner("claude-lab · Messages API chat", tools=", ".join(registry.names()))
         ledger = messages_chat(client, registry, progress, system="Answer briefly.", status=status, answer=show_answer)
         print(f"session total: {ledger.summary()}", file=sys.stderr)
     elif a.action == "ask":
@@ -109,7 +155,9 @@ def cmd_messages(a: argparse.Namespace) -> None:
         emit(done_event(got.ledger, started, turns=got.attempts))
     elif a.action == "tools":
         with progress.working():
-            text = tools.run_tool_loop(client, registry, a.text, model=model, on_event=emit).text
+            text = tools.run_tool_loop(
+                client, registry, a.text, model=model, on_event=emit, approve=tools.approve_with(approvals)
+            ).text
         show_answer(text)
     elif a.action == "cache":
         with progress.working():
@@ -124,6 +172,7 @@ def cmd_sdk(a: argparse.Namespace) -> None:
     from claude_lab.agent_sdk import mcp_servers, subagents, tools
     from claude_lab.agent_sdk.hooks import AuditLog, default_hooks
     from claude_lab.agent_sdk.options import AgentConfig
+    from claude_lab.agent_sdk.permissions import PermissionPolicy, make_can_use_tool
     from claude_lab.agent_sdk.runner import AgentResult, stream_agent
 
     audit = AuditLog()
@@ -131,6 +180,8 @@ def cmd_sdk(a: argparse.Namespace) -> None:
         allowed_tools=["Read", "Grep", "Glob", *(tools.tool_id(n) for n in tools.READ_ONLY_TOOL_NAMES)],
         mcp_servers={tools.SERVER_NAME: tools.lab_server()},
         hooks=default_hooks(audit),
+        # These need a screen the lab does not have; plan mode would also differ from the mode shown.
+        disallowed_tools=["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"],
     )
     if a.action == "subagents":
         config.agents = subagents.LAB_AGENTS
@@ -141,8 +192,13 @@ def cmd_sdk(a: argparse.Namespace) -> None:
         config.allowed_tools += mcp_servers.allowed_tools(
             mcp_servers.AWAITDECISION, mcp_servers.AWAITDECISION_READ_TOOLS
         )
-    config.model = a.model or config.model
+    config.model = model = resolve_model(a.model or get_settings().lab_model)
     progress = Progress(enabled=not a.quiet)
+    approvals = _approvals(a, progress)
+    # Every call goes through the policy, so a mode change applies at once. An allow rule would bypass it.
+    free_tools, config.allowed_tools = tuple(config.allowed_tools), []
+    config.permission_mode = "default"
+    config.can_use_tool = make_can_use_tool(PermissionPolicy(Path.cwd(), free_tools, approvals))
 
     if a.action == "chat":
         from claude_lab.agent_sdk.sessions import Conversation
@@ -150,15 +206,10 @@ def cmd_sdk(a: argparse.Namespace) -> None:
 
         async def chat() -> float:
             async with Conversation(config) as conversation:
-                return await sdk_chat(
-                    conversation, progress, status=ChatStatus(config.model or DEFAULT_MODEL), answer=show_answer
-                )
+                status = ChatStatus(model, approvals=approvals)
+                return await sdk_chat(conversation, progress, status=status, answer=show_answer)
 
-        progress.banner(
-            "claude-lab · Agent SDK chat",
-            tools=", ".join(config.allowed_tools),
-            model=config.model or DEFAULT_MODEL,
-        )
+        progress.banner("claude-lab · Agent SDK chat", folder=str(Path.cwd()))
         total = asyncio.run(chat())
         print(f"session total: ${total:.4f}", file=sys.stderr)
         return
@@ -201,10 +252,22 @@ def cmd_evals(a: argparse.Namespace) -> int:
     return 1 if report.failures() and not mock else 0
 
 
+def _add_choices(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model", help="haiku, sonnet, opus, fable or a full id (default: see `claude-lab info`)")
+    about = "; ".join(f"{m}: {m.about}" for m in Mode)
+    parser.add_argument("--mode", type=Mode, choices=list(Mode), help=f"{about} (default: see `claude-lab info`)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="claude-lab", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="show the active feature and credentials").set_defaults(run=cmd_info)
+    d = sub.add_parser("model", help="show the models and pick the default one")
+    d.add_argument("name", nargs="?", help="haiku, sonnet, opus, fable or a full id; leave out to pick from a list")
+    d.set_defaults(run=cmd_model)
+    d = sub.add_parser("mode", help="pick the default approval mode")
+    d.add_argument("name", nargs="?", type=Mode, choices=list(Mode), help="leave out to pick from a list")
+    d.set_defaults(run=cmd_mode)
     sub.add_parser("sync-token", help="copy the Claude login token into .env").set_defaults(run=cmd_sync_token)
     t = sub.add_parser("sync-awaitdecision-token", help="copy the AwaitDecision MCP token into .env")
     t.add_argument("--token-file", type=Path, help="default: ~/.local/share/awaitdecision-mcp/mcp-token")
@@ -213,13 +276,13 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("action", choices=["ask", "chat", "stream", "extract", "tools", "cache"])
     m.add_argument("text", nargs="?", default="", help="the message (not needed for chat)")
     m.add_argument("-q", "--quiet", action="store_true", help="hide progress lines")
-    m.add_argument("--model", help=f"default: {DEFAULT_MODEL}")
+    _add_choices(m)
     m.set_defaults(run=cmd_messages, feature=Feature.MESSAGES_API)
     s = sub.add_parser("sdk", help="Agent SDK demos (LAB_FEATURE=sdk)")
     s.add_argument("action", choices=["ask", "chat", "subagents", "decisions"])
     s.add_argument("text", nargs="?", default="", help="the message (not needed for chat)")
     s.add_argument("-q", "--quiet", action="store_true", help="hide progress lines")
-    s.add_argument("--model", help=f"default: {DEFAULT_MODEL}")
+    _add_choices(s)
     s.set_defaults(run=cmd_sdk, feature=Feature.SDK)
     e = sub.add_parser("evals", help="run the smoke evals against the active feature")
     e.add_argument("--backend", choices=["messages", "sdk"], default=None)

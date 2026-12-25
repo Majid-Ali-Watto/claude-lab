@@ -5,6 +5,7 @@ import pytest
 from claude_lab.agent_sdk.hooks import AuditLog, default_hooks, guard_tools
 from claude_lab.agent_sdk.permissions import PermissionPolicy
 from claude_lab.agent_sdk.policy import dangerous_bash_reason, is_secret_path, is_within
+from claude_lab.approvals import Answer, Approvals, Mode
 
 
 @pytest.mark.parametrize(
@@ -71,21 +72,38 @@ async def test_audit_log_redacts():
 async def test_permission_policy(tmp_path):
     asked = []
 
-    async def approver(tool, args):
+    def ask(tool, args, is_edit):
         asked.append(tool)
-        return tool == "Write"
+        return Answer.ONCE if tool == "Write" else Answer.NO
 
-    p = PermissionPolicy(tmp_path, approver=approver)
+    p = PermissionPolicy(tmp_path, approvals=Approvals(ask=ask))
     assert (await p.decide("Read", {"file_path": str(tmp_path / "a")})).behavior == "allow"
     assert (await p.decide("Read", {"file_path": str(tmp_path / ".env")})).behavior == "deny"
     assert (await p.decide("Write", {"file_path": "/etc/passwd"})).behavior == "deny"  # outside the workspace
     assert (await p.decide("Write", {"file_path": str(tmp_path / "ok.txt")})).behavior == "allow"
     assert (await p.decide("Bash", {"command": "sudo rm x"})).behavior == "deny"
-    assert (await p.decide("Bash", {"command": "ls"})).behavior == "deny"  # approver said no
+    assert (await p.decide("Bash", {"command": "ls"})).behavior == "deny"  # the user said no
     assert asked == ["Write", "Bash"] and len(p.decisions) == 6
 
 
-async def test_without_an_approver_everything_unlisted_is_denied(tmp_path):
+async def test_edit_mode_frees_edits_inside_the_workspace_only(tmp_path):
+    p = PermissionPolicy(tmp_path, approvals=Approvals(Mode.EDIT))
+
+    async def decide(tool, **args):
+        return (await p.decide(tool, args)).behavior
+
+    assert await decide("Edit", file_path=str(tmp_path / "a")) == "allow"
+    assert await decide("NotebookEdit", notebook_path=str(tmp_path / "a.ipynb")) == "allow"
+    assert await decide("Edit", file_path="/etc/passwd") == "deny"
+    assert await decide("NotebookEdit", notebook_path="/etc/a.ipynb") == "deny"
+    assert await decide("Write", file_path=str(tmp_path / ".env")) == "deny"
+    assert await decide("Bash", command="ls") == "deny"  # still needs a yes, and nobody is there to give it
+    p.approvals.mode = Mode.READ_ONLY  # a switch applies to the next call
+    assert await decide("Edit", file_path=str(tmp_path / "a")) == "deny"
+    assert await decide("Read", file_path=str(tmp_path / "a")) == "allow"
+
+
+async def test_without_a_user_to_ask_everything_unlisted_is_denied(tmp_path):
     assert (
         await PermissionPolicy(Path(tmp_path)).decide("Write", {"file_path": str(tmp_path / "a")})
     ).behavior == "deny"

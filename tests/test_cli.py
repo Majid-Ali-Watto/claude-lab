@@ -63,3 +63,43 @@ def test_failed_evals_fail_the_command_except_on_the_mock(capsys, monkeypatch):
     monkeypatch.setattr(adapters, "sdk_responder", lambda config: lambda prompt: EvalOutput("wrong"))
     assert main(["evals"]) == 1
     get_settings.cache_clear()
+
+
+def test_default_model_and_mode_are_saved_and_used(capsys, monkeypatch, tmp_path):
+    from claude_lab import cli
+    from claude_lab.config import get_settings
+
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    for var in ("LAB_MODEL", "LAB_MODE"):
+        monkeypatch.setenv(var, "")  # restored after the test; the commands set them
+        monkeypatch.delenv(var)
+    get_settings.cache_clear()
+    assert main(["model", "opus"]) == 0 and main(["mode", "edit"]) == 0
+    assert (tmp_path / ".env").read_text() == "LAB_MODEL=claude-opus-5-5\nLAB_MODE=edit\n"
+    assert main(["messages", "ask", "hi"]) == 0
+    assert "model claude-opus-5-5" in capsys.readouterr().err
+    assert main(["model", "sonet"]) == 1 and "Use haiku, sonnet" in capsys.readouterr().err
+    assert main(["model"]) == 0 and "claude-opus-5-5" in capsys.readouterr().out  # no terminal: only shows it
+    get_settings.cache_clear()
+
+
+def test_sdk_calls_go_through_the_approval_policy(capsys, monkeypatch):
+    from claude_lab.agent_sdk import runner
+    from claude_lab.agent_sdk.runner import AgentEvent, AgentResult
+    from claude_lab.config import get_settings
+
+    seen = []
+
+    async def fake(prompt, config):
+        seen.append(config)
+        yield AgentEvent("result", result=AgentResult(text="ok"))
+
+    monkeypatch.setenv("LAB_FEATURE", "sdk")
+    get_settings.cache_clear()
+    monkeypatch.setattr(runner, "stream_agent", fake)
+    assert main(["sdk", "ask", "hi", "--model", "sonnet", "--mode", "edit"]) == 0
+    config = seen[0]
+    assert (config.model, config.permission_mode, config.allowed_tools) == ("claude-sonnet-5-5", "default", [])
+    policy = config.can_use_tool.__self__
+    assert policy.approvals.mode == "edit" and "Read" in policy.auto_allow
+    get_settings.cache_clear()

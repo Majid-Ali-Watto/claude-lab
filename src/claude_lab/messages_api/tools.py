@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from claude_lab.approvals import Approvals
 from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
 from claude_lab.common.safety import redact, truncate_middle, wrap_untrusted
 from claude_lab.common.usage import CallUsage, UsageLedger
@@ -51,6 +52,11 @@ class ToolOutcome:
 
 
 Approver = Callable[[ToolCall, Tool], bool]
+
+
+def approve_with(approvals: Approvals) -> Approver:
+    """Only tools that change something get here, so each one counts as an edit."""
+    return lambda call, tool: approvals.refusal(call.name, call.input, is_edit=True) is None
 
 
 class ToolRegistry:

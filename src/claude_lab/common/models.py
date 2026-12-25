@@ -7,6 +7,8 @@ https://www.anthropic.com/pricing before trusting a cost figure.
 from dataclasses import dataclass
 from enum import StrEnum
 
+from claude_lab.errors import LabError
+
 
 class Tier(StrEnum):
     FAST = "fast"
@@ -24,6 +26,11 @@ class ModelInfo:
     cache_read_per_mtok: float
     context_window: int = 1_000_000
     long_prompt_multiplier: float = 1.0  # applied to every rate when the prompt is over LONG_PROMPT_TOKENS
+
+    @property
+    def family(self) -> str:
+        """The short name people type: haiku, sonnet, opus, fable."""
+        return self.id.split("-")[1]
 
     # A 5-minute cache write costs 1.25x input.
     @property
@@ -79,6 +86,17 @@ def get_model(model_id: str) -> ModelInfo:
         if info.id == model_id:
             return info
     raise KeyError(f"Unknown model {model_id!r}. Known: {[m.id for m in CATALOG.values()]}")
+
+
+def resolve_model(name: str) -> str:
+    """A family name ("opus") becomes its catalog id. Any other Claude id passes, so new models work."""
+    for info in CATALOG.values():
+        if name.lower() == info.family:
+            return info.id
+    if "claude" not in name:
+        families = ", ".join(m.family for m in CATALOG.values())
+        raise LabError(f"unknown model {name!r}. Use {families}, or a full claude-... id")
+    return name
 
 
 def estimate_cost(

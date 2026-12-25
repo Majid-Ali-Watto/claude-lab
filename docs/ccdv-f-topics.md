@@ -15,7 +15,7 @@ Coverage is meant to be **Strong** in every domain (my own judgment, not an offi
 | | Authentication | `config.py` | `credentials.py`, `options.py` (`sdk_env`) |
 | | Error handling, retries, `retry-after`, fallback model | `resilience.py` | `runner.py` (`AgentRunError`), `options.py` |
 | Agents and Workflows (17%) | Tool-use loop (parallel calls, `pause_turn`, max turns) | `tools.py` | `runner.py` |
-| | Human approval for write tools | `tools.py` (`Approver`) | `permissions.py` |
+| | Human approval for write tools | `tools.py` (`Approver`), `approvals.py` | `permissions.py`, `approvals.py` |
 | | Subagents | | `subagents.py`, `.claude/agents/` |
 | | Plan, approve, execute, review; parallel fan-out | | `workflows.py` |
 | | Sessions: resume, fork, rewind, interrupt | | `sessions.py` |

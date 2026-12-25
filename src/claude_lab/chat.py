@@ -4,26 +4,66 @@ Type /help inside a chat for the commands. Ctrl-D or /exit leaves.
 """
 
 import asyncio
+import re
 from collections.abc import Callable
 from typing import Any
 
 import anthropic
 
-from claude_lab.common.models import DEFAULT_MODEL
+from claude_lab.approvals import Mode
+from claude_lab.common.models import DEFAULT_MODEL, resolve_model
 from claude_lab.common.usage import UsageLedger
 from claude_lab.errors import LabError
 from claude_lab.messages_api.client import Client
-from claude_lab.messages_api.tools import ToolRegistry, run_tool_loop
+from claude_lab.messages_api.tools import ToolRegistry, approve_with, run_tool_loop
 from claude_lab.progress import Progress
-from claude_lab.ui import ChatStatus, make_reader
+from claude_lab.ui import MODE_OPTIONS, MODEL_OPTIONS, ChatStatus, Pick, make_reader
+from claude_lab.ui import pick as pick_from_list
 
 PROMPT = "\u276f "  # a heavy right angle quote
-SDK_COMMANDS = ["/help", "/model", "/exit", "/quit"]
-MESSAGES_COMMANDS = ["/help", "/model", "/clear", "/exit", "/quit"]
-SDK_HELP = "/help  this list    /model <id>  switch model    /exit  leave (or Ctrl-D)"
-MESSAGES_HELP = (
-    "/help  this list    /model <id>  switch model    /clear  forget the conversation    /exit  leave (or Ctrl-D)"
-)
+SDK_COMMANDS = {
+    "/model": "pick the model, or name it: /model opus",
+    "/mode": "pick what needs your approval: /mode read-only, ask or edit (or Shift+Tab)",
+    "/help": "this list",
+    "/exit": "leave (or Ctrl-D)",
+}
+MESSAGES_COMMANDS = {"/clear": "forget the conversation", **SDK_COMMANDS}
+
+
+def _help(commands: dict[str, str]) -> str:
+    return "\n".join(f"  {name:<8} {about}" for name, about in commands.items())
+
+
+def _unknown_command(line: str) -> str | None:
+    """A mistyped /command must not go to the model as a message. A path such as /etc/hosts is not a command."""
+    word = line.split()[0]
+    return f"unknown command {word}. Type /help for the list" if re.fullmatch(r"/[a-z-]*", word) else None
+
+
+def _choose_model(value: str, status: ChatStatus, pick: Pick, out: Callable[[str], None]) -> str | None:
+    """The model to switch to: the one named, else one picked from the list. None means keep the current one."""
+    try:
+        model = resolve_model(value) if value else pick("Model", MODEL_OPTIONS, status.model)
+    except LabError as exc:
+        out(f"error: {exc}")
+        return None
+    if model is None:
+        out(f"model: {status.model} (not changed)")
+    return model
+
+
+def _change_mode(value: str, status: ChatStatus, pick: Pick, out: Callable[[str], None]) -> None:
+    approvals = status.approvals
+    try:
+        mode = Mode(value) if value else pick("Mode", MODE_OPTIONS, approvals.mode)
+    except ValueError:
+        out(f"error: unknown mode {value!r}. Use {', '.join(Mode)}")
+        return
+    if mode is None:
+        out(f"mode: {approvals.mode} (not changed)")
+        return
+    approvals.mode = mode
+    out(f"mode: {mode} ({mode.about})")
 
 
 async def _read_line(read: Callable[[str], str]) -> str | None:
@@ -43,22 +83,29 @@ async def sdk_chat(
     read: Callable[[str], str] | None = None,
     out: Callable[[str], None] = print,
     answer: Callable[[str], None] | None = None,
+    pick: Pick = pick_from_list,
 ) -> float:
     """Chat with an agent. `conversation` is an open agent_sdk.sessions.Conversation. Returns the total cost."""
     status = status or ChatStatus("agent")
     read = read or make_reader(status, SDK_COMMANDS)
     answer = answer or out
     total = 0.0
-    out(SDK_HELP)
+    out(_help(SDK_COMMANDS))
     while (line := await _read_line(read)) is not None:
         if not line:
             continue
         if line in ("/exit", "/quit"):
             break
-        if line == "/help":
-            out(SDK_HELP)
-        elif line.startswith("/model "):
-            model = line.split(maxsplit=1)[1]
+        command, _, value = line.partition(" ")
+        value = value.strip()
+        if command == "/help":
+            out(_help(SDK_COMMANDS))
+        elif command == "/mode":
+            await asyncio.to_thread(_change_mode, value, status, pick, out)
+        elif command == "/model":
+            model = await asyncio.to_thread(_choose_model, value, status, pick, out)
+            if model is None:
+                continue
             try:
                 await conversation.switch_model(model)
             except LabError as exc:
@@ -66,6 +113,8 @@ async def sdk_chat(
                 continue
             status.model = model
             out(f"model: {model}")
+        elif error := _unknown_command(line):
+            out(error)
         else:
             text = ""
             with progress.working():
@@ -96,6 +145,7 @@ def messages_chat(
     read: Callable[[str], str] | None = None,
     out: Callable[[str], None] = print,
     answer: Callable[[str], None] | None = None,
+    pick: Pick = pick_from_list,
 ) -> UsageLedger:
     """Chat over the Messages API with tools. The API is stateless: `history` is sent again with every request."""
     status = status or ChatStatus(model)
@@ -103,7 +153,7 @@ def messages_chat(
     answer = answer or out
     history: list[dict[str, Any]] = []
     ledger = UsageLedger()
-    out(MESSAGES_HELP)
+    out(_help(MESSAGES_COMMANDS))
     while True:
         try:
             line = read(PROMPT).strip()
@@ -114,20 +164,27 @@ def messages_chat(
             continue
         if line in ("/exit", "/quit"):
             return ledger
-        if line == "/help":
-            out(MESSAGES_HELP)
-        elif line == "/clear":
+        command, _, value = line.partition(" ")
+        value = value.strip()
+        if command == "/help":
+            out(_help(MESSAGES_COMMANDS))
+        elif command == "/mode":
+            _change_mode(value, status, pick, out)
+        elif command == "/clear":
             history.clear()
             out("history cleared")
-        elif line.startswith("/model "):
-            status.model = line.split(maxsplit=1)[1]
-            out(f"model: {status.model}")
+        elif command == "/model":
+            if model := _choose_model(value, status, pick, out):
+                status.model = model
+                out(f"model: {model}")
+        elif error := _unknown_command(line):
+            out(error)
         else:
             try:
                 with progress.working():
                     result = run_tool_loop(
                         client, registry, line, model=status.model, system=system, history=history, ledger=ledger,
-                        on_event=progress.loop_event,
+                        on_event=progress.loop_event, approve=approve_with(status.approvals),
                     )  # fmt: skip
             except (
                 LabError,

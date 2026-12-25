@@ -37,9 +37,12 @@ class Progress:
         self._started = False  # a chat sends "start" every turn; show it once
         self._pending = ""  # main-agent text held back: if it is the last text, it is the answer, shown on stdout
         self._status: Status | None = None
+        self._held: list[tuple[str, tuple[str, ...]]] | None = None  # lines waiting for paused() to end
 
     def _p(self, text: str, *styles: str) -> None:
-        if self.enabled:
+        if self._held is not None:
+            self._held.append((text, styles))
+        elif self.enabled:
             self.console.print(text, style=" ".join(styles), soft_wrap=True)
 
     @contextmanager
@@ -55,6 +58,22 @@ class Progress:
         finally:
             self._status.stop()
             self._status = None
+
+    @contextmanager
+    def paused(self) -> Iterator[None]:
+        """Hold the spinner and step lines while the user answers a question, so nothing draws over it."""
+        status = self._status
+        if status:
+            status.stop()
+        self._held = []
+        try:
+            yield
+        finally:
+            held, self._held = self._held, None
+            for text, styles in held:
+                self._p(text, *styles)
+            if status:
+                status.start()
 
     def _doing(self, text: str) -> None:
         if self._status:

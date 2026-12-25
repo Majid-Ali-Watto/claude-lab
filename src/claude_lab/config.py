@@ -1,9 +1,10 @@
 """Settings read from the environment and the project's .env file.
 
-Two secrets and one switch:
+Two secrets, one switch and two defaults:
   ANTHROPIC_API_KEY        Messages API key. Empty means the mock is used.
   CLAUDE_CODE_OAUTH_TOKEN  Claude subscription token for the Agent SDK.
   LAB_FEATURE              "messages_api" or "sdk": the part that is enabled.
+  LAB_MODEL, LAB_MODE      default model and approval mode (`claude-lab model`, `claude-lab mode`).
 """
 
 from enum import StrEnum
@@ -12,6 +13,8 @@ from functools import lru_cache
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from claude_lab.approvals import Mode
+from claude_lab.common.models import DEFAULT_MODEL
 from claude_lab.errors import FeatureDisabledError
 
 
@@ -24,6 +27,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
 
     lab_feature: Feature = Feature.MESSAGES_API
+    lab_model: str = DEFAULT_MODEL
+    lab_mode: Mode = Mode.ASK
     anthropic_api_key: SecretStr | None = None
     claude_code_oauth_token: SecretStr | None = None
     awaitdecision_url: str = "http://localhost:8077/mcp"
