@@ -293,6 +293,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    try:
+        get_settings()  # a bad value in .env fails here with a message, before the menu or any command
+    except LabError as exc:
+        print(redact(f"error: {exc}"), file=sys.stderr)
+        return 1
     if not argv and is_tty():
         from claude_lab.menu import run_menu
 

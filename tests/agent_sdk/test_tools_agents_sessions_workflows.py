@@ -52,7 +52,7 @@ def test_project_claude_folder_has_valid_frontmatter():
 def test_mcp_server_configs_and_tool_names(sdk_settings):
     cfg = mcp_servers.awaitdecision(sdk_settings)["awaitdecision-mcp"]
     assert cfg["type"] == "http" and cfg["headers"] == {}
-    assert mcp_servers.http_server("http://x", "tok")["headers"] == {"Authorization": "Bearer tok"}
+    assert mcp_servers.http_server("http://x", "TOK")["headers"] == {"Authorization": "Bearer ${TOK}"}
     allowed = mcp_servers.allowed_tools("awaitdecision-mcp", mcp_servers.AWAITDECISION_READ_TOOLS)
     assert "mcp__awaitdecision-mcp__search_questions" in allowed and not any("create" in t for t in allowed)
 

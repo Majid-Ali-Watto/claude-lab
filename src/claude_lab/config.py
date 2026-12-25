@@ -10,12 +10,12 @@ Two secrets, one switch and two defaults:
 from enum import StrEnum
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from claude_lab.approvals import Mode
 from claude_lab.common.models import DEFAULT_MODEL
-from claude_lab.errors import FeatureDisabledError
+from claude_lab.errors import FeatureDisabledError, LabError
 
 
 class Feature(StrEnum):
@@ -57,4 +57,8 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    try:
+        return Settings()
+    except ValidationError as exc:
+        bad = ", ".join(str(e["loc"][0]) for e in exc.errors())
+        raise LabError(f"invalid value for {bad} in .env or the environment; fix it or remove the line") from None

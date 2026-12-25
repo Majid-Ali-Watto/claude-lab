@@ -1,6 +1,9 @@
 import pytest
 from claude_agent_sdk import CLINotFoundError, ProcessError
+from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+from pydantic import SecretStr
 
+from claude_lab.agent_sdk import mcp_servers
 from claude_lab.agent_sdk.options import AgentConfig, build_options, sdk_env
 from claude_lab.agent_sdk.runner import run_agent, run_agent_sync, stream_agent
 from claude_lab.config import Feature, Settings
@@ -27,6 +30,18 @@ def test_api_key_never_reaches_the_sdk_process():
     s = Settings(_env_file=None, lab_feature=Feature.SDK, anthropic_api_key="sk-ant-should-not-leak")
     env = sdk_env(s)
     assert "sk-ant-should-not-leak" not in env.values() and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+
+
+def test_awaitdecision_token_goes_in_the_environment_not_the_arguments(sdk_settings):
+    s = sdk_settings.model_copy(update={"awaitdecision_token": SecretStr("ad-secret")})
+    servers = mcp_servers.awaitdecision(s)
+    options = build_options(AgentConfig(mcp_servers=servers), s)
+    transport = SubprocessCLITransport(prompt="hi", options=options)
+    transport._cli_path = "claude"  # normally found by connect()
+    command = " ".join(transport._build_command())
+    assert "Bearer ${AWAITDECISION_TOKEN}" in command and "ad-secret" not in command
+    assert options.env["AWAITDECISION_TOKEN"] == "ad-secret"
+    assert "AWAITDECISION_TOKEN" not in build_options(AgentConfig(), s).env  # only when the server is used
 
 
 def test_sdk_needs_the_flag(messages_settings):

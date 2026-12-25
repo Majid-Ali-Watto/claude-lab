@@ -84,7 +84,7 @@ async def test_sdk_chat_picks_model_and_mode_from_a_list_and_takes_short_names()
     await sdk_chat(
         chat, Progress(enabled=False), status=status, read=read, out=out.append, pick=lambda *a: next(picks)
     )
-    assert chat.models == ["claude-sonnet-5-5", "claude-opus-5-5"] and status.model == "claude-opus-5-5"
+    assert chat.models == ["claude-sonnet-5-5", "claude-opus-5-6"] and status.model == "claude-opus-5-6"
     assert "model: claude-sonnet-5-5 (not changed)" in out  # the second pick was cancelled
     assert status.approvals.mode is Mode.EDIT and any("unknown mode 'nope'" in o for o in out)
     assert chat.prompts == ["/etc/hosts is what?"]  # a typo is not sent to the model, a path is

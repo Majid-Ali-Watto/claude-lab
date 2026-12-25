@@ -75,11 +75,11 @@ def test_default_model_and_mode_are_saved_and_used(capsys, monkeypatch, tmp_path
         monkeypatch.delenv(var)
     get_settings.cache_clear()
     assert main(["model", "opus"]) == 0 and main(["mode", "edit"]) == 0
-    assert (tmp_path / ".env").read_text() == "LAB_MODEL=claude-opus-5-5\nLAB_MODE=edit\n"
+    assert (tmp_path / ".env").read_text() == "LAB_MODEL=claude-opus-5-6\nLAB_MODE=edit\n"
     assert main(["messages", "ask", "hi"]) == 0
-    assert "model claude-opus-5-5" in capsys.readouterr().err
+    assert "model claude-opus-5-6" in capsys.readouterr().err
     assert main(["model", "sonet"]) == 1 and "Use haiku, sonnet" in capsys.readouterr().err
-    assert main(["model"]) == 0 and "claude-opus-5-5" in capsys.readouterr().out  # no terminal: only shows it
+    assert main(["model"]) == 0 and "claude-opus-5-6" in capsys.readouterr().out  # no terminal: only shows it
     get_settings.cache_clear()
 
 
@@ -99,7 +99,18 @@ def test_sdk_calls_go_through_the_approval_policy(capsys, monkeypatch):
     monkeypatch.setattr(runner, "stream_agent", fake)
     assert main(["sdk", "ask", "hi", "--model", "sonnet", "--mode", "edit"]) == 0
     config = seen[0]
-    assert (config.model, config.permission_mode, config.allowed_tools) == ("claude-sonnet-5-5", "default", [])
+    assert (config.model, config.permission_mode, config.allowed_tools) == ("claude-sonnet-5-6", "default", [])
     policy = config.can_use_tool.__self__
     assert policy.approvals.mode == "edit" and "Read" in policy.auto_allow
+    get_settings.cache_clear()
+
+
+def test_bad_setting_prints_a_message_not_a_traceback(capsys, monkeypatch):
+    from claude_lab.config import get_settings
+
+    monkeypatch.setenv("LAB_FEATURE", "nope")
+    get_settings.cache_clear()
+    assert main(["info"]) == 1
+    err = capsys.readouterr().err
+    assert "lab_feature" in err and "Traceback" not in err
     get_settings.cache_clear()

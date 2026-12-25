@@ -40,8 +40,8 @@ class ModelInfo:
 
 CATALOG: dict[Tier, ModelInfo] = {
     Tier.FAST: ModelInfo("claude-haiku-5-5", Tier.FAST, 0.10, 0.50, 0.01, long_prompt_multiplier=5.0),
-    Tier.BALANCED: ModelInfo("claude-sonnet-5-5", Tier.BALANCED, 2.0, 10.0, 0.10),
-    Tier.CAPABLE: ModelInfo("claude-opus-5-5", Tier.CAPABLE, 4.0, 20.0, 0.20),
+    Tier.BALANCED: ModelInfo("claude-sonnet-5-6", Tier.BALANCED, 2.0, 10.0, 0.10),
+    Tier.CAPABLE: ModelInfo("claude-opus-5-6", Tier.CAPABLE, 4.0, 20.0, 0.20),
     Tier.FRONTIER: ModelInfo("claude-fable-5-2", Tier.FRONTIER, 8.0, 40.0, 0.20),
 }
 LONG_PROMPT_TOKENS = 100_000

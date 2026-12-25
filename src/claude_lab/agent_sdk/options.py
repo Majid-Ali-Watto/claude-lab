@@ -7,6 +7,7 @@ Defaults that matter:
   auth                       the subscription token is passed, the API key is blanked
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,10 @@ from typing import Any
 from claude_agent_sdk import AgentDefinition, ClaudeAgentOptions, HookMatcher
 from claude_agent_sdk.types import PermissionMode
 
+from claude_lab.agent_sdk.mcp_servers import AWAITDECISION
 from claude_lab.common.models import DEFAULT_MODEL
 from claude_lab.config import Feature, Settings, get_settings
+from claude_lab.credentials import AWAITDECISION_VAR
 
 
 @dataclass
@@ -43,15 +46,17 @@ class AgentConfig:
     checkpoints: bool = False  # lets a Conversation rewind files
 
 
-def sdk_env(settings: Settings) -> dict[str, str]:
+def sdk_env(settings: Settings, mcp_servers: Collection[str] = ()) -> dict[str, str]:
     """Environment for the Claude Code process.
 
     ANTHROPIC_API_KEY is blanked on purpose: if it were set, Claude Code would bill the API
-    account instead of using the subscription.
+    account instead of using the subscription. A server's token is passed only when that server is used.
     """
     env = {"ANTHROPIC_API_KEY": ""}
     if settings.sdk_token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = settings.sdk_token
+    if AWAITDECISION in mcp_servers and settings.awaitdecision_token:
+        env[AWAITDECISION_VAR] = settings.awaitdecision_token.get_secret_value()
     return env
 
 
@@ -80,5 +85,5 @@ def build_options(config: AgentConfig, settings: Settings | None = None) -> Clau
         resume=config.resume,
         fork_session=config.fork_session,
         enable_file_checkpointing=config.checkpoints,
-        env=sdk_env(settings),
+        env=sdk_env(settings, config.mcp_servers),
     )

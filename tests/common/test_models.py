@@ -36,3 +36,11 @@ def test_haiku_prompts_over_100k_tokens_cost_five_times_as_much():
 def test_unknown_model():
     with pytest.raises(KeyError):
         get_model("nope")
+
+
+def test_family_names_resolve_to_the_current_generation():
+    from claude_lab.common.models import resolve_model
+
+    assert resolve_model("opus") == "claude-opus-5-6"
+    assert resolve_model("sonnet") == "claude-sonnet-5-6"
+    assert resolve_model("haiku") == "claude-haiku-5-5"

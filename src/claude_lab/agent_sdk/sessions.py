@@ -17,7 +17,7 @@ class Conversation:
     async with Conversation(config) as chat:
         await chat.ask("Read the README")
         await chat.ask("Now summarize it")      # remembers the first turn
-        await chat.switch_model("claude-sonnet-5-5")
+        await chat.switch_model("claude-sonnet-5-6")
     """
 
     def __init__(self, config: AgentConfig, settings: Settings | None = None):
