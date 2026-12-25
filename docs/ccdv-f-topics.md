@@ -40,6 +40,6 @@ Coverage is meant to be **Strong** in every domain (my own judgment, not an offi
 
 ## What was run live
 
-The Agent SDK module was run live with Haiku on 2026-12-26: chat, session fork, subagents, the secrets hook, the plan-execute-review workflow, the MCP server and the smoke evals. Rewinding files was not.
+The Agent SDK module was run live with Haiku on 2026-12-26: chat, session fork, subagents, the secrets hook, the plan-execute-review workflow, the MCP server and the smoke evals. Rewinding files, parallel fan-out and the AwaitDecision search were not.
 
 The Messages API module has only run against the mock, because no `ANTHROPIC_API_KEY` was available. Token counts, cache hits, web search, file uploads, refusal fallback and batch timing are simulated, so run `claude-lab messages ask`, `web`, `document` and `batch` once with a key before relying on them.
