@@ -90,7 +90,7 @@ async def fan_out(
     *,
     max_concurrency: int = 3,
     runner: Runner = run_agent,
-) -> list[AgentResult | Exception]:
+) -> list[AgentResult | BaseException]:
     """Run independent tasks in parallel. One failure is returned in its slot and does not cancel the others."""
     gate = asyncio.Semaphore(max_concurrency)
 

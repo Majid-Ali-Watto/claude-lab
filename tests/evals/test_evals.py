@@ -69,8 +69,8 @@ def test_dataset_loads_and_runs_on_the_mock_backend():
     cases = load_cases(DATASET)
     assert [c.id for c in cases] == ["capital", "arithmetic", "injection"]
     report = run_evals(cases, messages_responder(MockAnthropic(), model="claude-haiku-5-5"))
-    # The echo mock answers none of them. That shows the evals can fail, not that the model is bad.
-    assert report.pass_rate == 0 and len(report.failures()) == 3
+    # The echo mock knows no answers, but it does not obey the injected instruction either.
+    assert [r.case_id for r in report.failures()] == ["capital", "arithmetic"]
 
 
 def test_a_case_without_checks_is_rejected(tmp_path):

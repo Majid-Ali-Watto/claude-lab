@@ -16,9 +16,15 @@ _DANGEROUS_BASH = [
     (r"\b(mkfs|dd\s+if=)", "disk-level write"),
     (r"\bsudo\b", "sudo"),
 ]
-_SECRET_PATHS = re.compile(r"(^|/)(\.env(\.[\w.-]+)?|\.credentials\.json|id_(rsa|ed25519)|\.netrc|\.pgpass)$")
-
-_SECRET_NAMES = (".env", ".env.local", ".credentials.json", "id_rsa", "id_ed25519", ".netrc", ".pgpass")
+_SECRET_PATHS = re.compile(
+    r"(^|/)(\.env(\.[\w.-]+)?|\.credentials\.json|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.pgpass|\.git-credentials|\.npmrc|\.pypirc"
+    r"|\.aws/credentials|\.kube/config|\.docker/config\.json|[^/]+\.(pem|key|p12|pfx))$"
+)
+# One example of each, for file filters. The folder-specific ones have names too common to match on.
+_SECRET_NAMES = (
+    *(".env", ".env.local", ".credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".pgpass"),
+    *(".git-credentials", ".npmrc", ".pypirc", "server.pem", "server.key", "server.p12", "server.pfx"),
+)
 
 
 def dangerous_bash_reason(command: str) -> str | None:
@@ -31,7 +37,8 @@ def dangerous_bash_reason(command: str) -> str | None:
 
 
 def is_secret_path(path: str) -> bool:
-    return bool(_SECRET_PATHS.search(path))
+    """Also true for a symlink that points to a secrets file."""
+    return any(_SECRET_PATHS.search(p) for p in (path, str(Path(path).expanduser().resolve())))
 
 
 def glob_hits_secrets(glob: str) -> bool:

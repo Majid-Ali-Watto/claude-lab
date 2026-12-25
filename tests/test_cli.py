@@ -66,10 +66,8 @@ def test_failed_evals_fail_the_command_except_on_the_mock(capsys, monkeypatch):
 
 
 def test_default_model_and_mode_are_saved_and_used(capsys, monkeypatch, tmp_path):
-    from claude_lab import cli
     from claude_lab.config import get_settings
 
-    monkeypatch.setattr(cli, "ROOT", tmp_path)
     for var in ("LAB_MODEL", "LAB_MODE"):
         monkeypatch.setenv(var, "")  # restored after the test; the commands set them
         monkeypatch.delenv(var)

@@ -32,7 +32,7 @@ def estimate_tokens(obj: Any) -> int:
 
 
 def text_reply(
-    text: str, *, stop_reason: str = "end_turn", model: str = MOCK_MODEL, usage: Usage | None = None
+    text: str, *, stop_reason: Any = "end_turn", model: str = MOCK_MODEL, usage: Usage | None = None
 ) -> Message:
     return Message(
         id=f"msg_mock_{next(_ids)}",
@@ -48,7 +48,7 @@ def text_reply(
 
 def tool_calls(*calls: tuple[str, dict], model: str = MOCK_MODEL) -> Message:
     """A reply asking for one or more tools at once (parallel tool use)."""
-    blocks = [
+    blocks: Any = [
         ToolUseBlock(type="tool_use", id=f"toolu_mock_{next(_ids)}", name=name, input=args) for name, args in calls
     ]
     return Message(
@@ -169,6 +169,22 @@ class MockBatches:
         )
 
 
+class MockFiles:
+    """The Files API: remembers what is stored, so tests can check that uploads are deleted."""
+
+    def __init__(self) -> None:
+        self.stored: dict[str, str] = {}
+
+    def upload(self, *, file: Any, expires_in_seconds: int | None = None) -> SimpleNamespace:
+        file_id = f"file_mock_{next(_ids)}"
+        self.stored[file_id] = file[0]
+        return SimpleNamespace(id=file_id, filename=file[0])
+
+    def delete(self, file_id: str) -> SimpleNamespace:
+        del self.stored[file_id]
+        return SimpleNamespace(id=file_id)
+
+
 class MockMessages:
     def __init__(self, owner: "MockAnthropic"):
         self._owner = owner
@@ -248,3 +264,5 @@ class MockAnthropic:
         self.batch_errors = batch_errors or set()
         self.batch_polls_until_done = batch_polls_until_done
         self.messages = MockMessages(self)
+        self.beta = SimpleNamespace(messages=self.messages)
+        self.files = MockFiles()

@@ -81,9 +81,7 @@ async def test_sdk_chat_picks_model_and_mode_from_a_list_and_takes_short_names()
     chat, out, status = FakeConversation(), [], ChatStatus("claude-haiku-5-5")
     picks = iter(["claude-sonnet-5-5", None, Mode.EDIT])
     read = inputs("/model", "/model", "/mode", "/model opus", "/mode nope", "/modle opus", "/etc/hosts is what?")
-    await sdk_chat(
-        chat, Progress(enabled=False), status=status, read=read, out=out.append, pick=lambda *a: next(picks)
-    )
+    await sdk_chat(chat, Progress(enabled=False), status=status, read=read, out=out.append, pick=lambda *a: next(picks))
     assert chat.models == ["claude-sonnet-5-5", "claude-opus-5-6"] and status.model == "claude-opus-5-6"
     assert "model: claude-sonnet-5-5 (not changed)" in out  # the second pick was cancelled
     assert status.approvals.mode is Mode.EDIT and any("unknown mode 'nope'" in o for o in out)
@@ -195,3 +193,21 @@ def test_cli_needs_a_message_unless_chatting(capsys):
     with pytest.raises(SystemExit):
         main(["messages", "ask"])
     assert "needs a message" in capsys.readouterr().err
+
+
+def test_long_chat_compacts_itself_and_ctrl_c_stops_only_the_turn(capsys):
+    from claude_lab.messages_api.demo_tools import build_demo_tools
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    client = MockAnthropic(["a", "b", "c", "the summary", interrupt, "d"])
+    lines, out = iter(["1", "2", "3", "4", "5", "/exit"]), []
+    messages_chat(
+        client, ToolRegistry(build_demo_tools()), Progress(enabled=False), read=lambda _: next(lines), out=out.append,
+        compact_at=1,
+    )  # fmt: skip
+    assert "compacted 6 messages to 6" in out and any("interrupted" in line for line in out)
+    sent = client.calls[-2]["messages"]  # turn 5; the last call compacts again
+    assert "the summary" in sent[0]["content"] and sent[-1]["content"] == "5"
+    assert "4" not in [m["content"] for m in sent]

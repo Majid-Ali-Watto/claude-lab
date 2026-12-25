@@ -7,6 +7,7 @@ The token is never printed, only a masked form.
 
 import json
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,7 +50,14 @@ def read_oauth_token(path: Path | None = None) -> OAuthToken:
 
 
 def upsert_env_var(env_path: Path, key: str, value: str) -> None:
-    """Set KEY=value in a .env file, keeping every other line, and restrict it to the owner."""
+    """Set KEY=value in a .env file, keeping every other line, and restrict it to the owner.
+
+    Written to a temporary file and renamed, so a crash cannot leave a half-written file without the other secrets.
+    """
+    if any(c in value for c in "\r\n"):
+        raise CredentialsError(f"The value for {key} has a line break in it.")
+    env_path = env_path.resolve()  # a symlinked .env stays a symlink
+    env_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lines = env_path.read_text().splitlines() if env_path.exists() else []
     new_line = f"{key}={value}"
     for i, line in enumerate(lines):
@@ -58,9 +66,14 @@ def upsert_env_var(env_path: Path, key: str, value: str) -> None:
             break
     else:
         lines.append(new_line)
-    env_path.touch(mode=0o600)
-    env_path.chmod(0o600)  # before the secret is written, not after
-    env_path.write_text("\n".join(lines) + "\n")
+    fd, tmp = tempfile.mkstemp(dir=env_path.parent, prefix=".env.")  # mkstemp creates it owner-only
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, env_path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def sync_token(env_path: Path, credentials_path: Path | None = None) -> str:

@@ -11,9 +11,10 @@ MSG = env LAB_FEATURE=messages_api $(LAB)
 need_q = @test -n "$$Q" || { echo 'Missing message. Use: make $@ Q="your message"'; exit 2; }
 
 .DEFAULT_GOAL := help
-.PHONY: menu help install lint test check info model mode sync-token sync-awaitdecision-token \
-        sdk-ask sdk-chat sdk-subagents sdk-decisions \
+.PHONY: menu help install lint format test check build info model mode sync-token sync-awaitdecision-token \
+        sdk-ask sdk-chat sdk-subagents sdk-decisions sdk-workflow sessions mcp-server \
         messages-ask messages-chat messages-stream messages-extract messages-tools messages-cache \
+        messages-web messages-document messages-batch \
         evals evals-sdk
 
 help: ## show this list
@@ -26,8 +27,17 @@ menu: ## pick what to run from a list (also: claude-lab with no arguments)
 install: ## install dependencies
 	uv sync
 
-lint: ## ruff
+lint: ## ruff (rules and formatting) and mypy
 	uv run ruff check src tests
+	uv run ruff format --check src tests
+	uv run mypy
+
+format: ## let ruff rewrite the code
+	uv run ruff check --fix src tests
+	uv run ruff format src tests
+
+build: ## wheel and source archive in dist/
+	uv build
 
 test: ## offline tests (no network, no key)
 	uv run pytest -q
@@ -65,6 +75,16 @@ sdk-decisions: ## the agent searches AwaitDecision:  Q="..."
 	$(need_q)
 	$(SDK) sdk decisions "$$Q"
 
+sdk-workflow: ## plan, your approval, execute, review:  Q="goal"
+	$(need_q)
+	$(SDK) sdk workflow "$$Q"
+
+sessions: ## agent sessions of this folder (continue with: claude-lab sdk chat --resume ID)
+	$(LAB) sessions
+
+mcp-server: ## serve the lab's tools over MCP (stdio), for an MCP client to start
+	@$(LAB) mcp-server
+
 evals-sdk: ## smoke evals against the Agent SDK
 	$(SDK) evals
 
@@ -91,6 +111,17 @@ messages-tools: ## tool-use loop (calculator, notes):  Q="..."
 messages-cache: ## prompt caching demo:  Q="some text"
 	$(need_q)
 	$(MSG) messages cache "$$Q"
+
+messages-web: ## answer from the web with sources:  Q="..."
+	$(need_q)
+	$(MSG) messages web "$$Q"
+
+messages-document: ## ask about a file, with citations:  F=report.pdf Q="..."
+	$(need_q)
+	$(MSG) messages document "$$Q" --file "$(F)"
+
+messages-batch: ## half-price batch, one prompt on each line:  F=prompts.txt
+	$(MSG) messages batch --file "$(F)"
 
 evals: ## smoke evals against the Messages API
 	$(MSG) evals

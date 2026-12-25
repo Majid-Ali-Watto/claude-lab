@@ -9,6 +9,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from claude_lab.common.usage import CallUsage, UsageLedger
+from claude_lab.errors import BatchTimeoutError, InputError
 from claude_lab.messages_api.basic import text_of
 from claude_lab.messages_api.client import Client
 from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
@@ -25,6 +27,7 @@ class BatchReport:
     batch_id: str
     succeeded: dict[str, str] = field(default_factory=dict)  # custom_id -> text
     failed: dict[str, str] = field(default_factory=dict)  # custom_id -> reason (errored, expired, refusal...)
+    ledger: UsageLedger = field(default_factory=UsageLedger)
 
     @property
     def ok(self) -> bool:
@@ -34,8 +37,11 @@ class BatchReport:
 def submit(client: Client, items: list[BatchItem]) -> str:
     ids = [i.custom_id for i in items]
     if len(set(ids)) != len(ids):
-        raise ValueError("custom_id values must be unique.")
-    batch = client.messages.batches.create(requests=[{"custom_id": i.custom_id, "params": i.params} for i in items])
+        raise InputError("custom_id values must be unique.")
+    if not items:
+        raise InputError("The batch is empty.")
+    requests: list[Any] = [{"custom_id": i.custom_id, "params": i.params} for i in items]
+    batch = client.messages.batches.create(requests=requests)  # not retried: a lost reply could mean paying twice
     return batch.id
 
 
@@ -60,22 +66,25 @@ def wait(
     waited = 0.0
     while status() != "ended":
         if waited >= timeout_seconds:
-            client.messages.batches.cancel(batch_id)
-            raise TimeoutError(f"Batch {batch_id} did not finish in {timeout_seconds}s and was canceled.")
+            call_with_retry(lambda: client.messages.batches.cancel(batch_id), retry, sleep=sleep)
+            raise BatchTimeoutError(f"Batch {batch_id} did not finish in {timeout_seconds}s and was canceled.")
         sleep(poll_seconds)
         waited += poll_seconds
 
 
 def collect(client: Client, batch_id: str) -> BatchReport:
     report = BatchReport(batch_id)
-    for entry in client.messages.batches.results(batch_id):
+    entries: list[Any] = call_with_retry(lambda: list(client.messages.batches.results(batch_id)))
+    for entry in entries:
         result = entry.result
-        if result.type == "succeeded" and result.message.stop_reason not in ("end_turn", "stop_sequence"):
-            report.failed[entry.custom_id] = str(result.message.stop_reason)  # refused or cut off: not an answer
-        elif result.type == "succeeded":
+        if result.type != "succeeded":
+            report.failed[entry.custom_id] = result.type
+            continue
+        report.ledger.add(CallUsage.from_message(result.message.model, result.message, batch=True))
+        if result.message.stop_reason in ("end_turn", "stop_sequence"):
             report.succeeded[entry.custom_id] = text_of(result.message)
         else:
-            report.failed[entry.custom_id] = result.type
+            report.failed[entry.custom_id] = str(result.message.stop_reason)  # refused or cut off: not an answer
     return report
 
 

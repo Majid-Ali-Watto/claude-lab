@@ -2,12 +2,14 @@
 
 import ast
 import operator
+from collections.abc import Callable
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from claude_lab.messages_api.tools import Tool
 
-_OPS = {
+_OPS: dict[type[ast.AST], Callable[..., Any]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
@@ -53,6 +55,11 @@ class SaveInput(BaseModel):
 
 def build_demo_tools(notes: dict[str, str] | None = None) -> list[Tool]:
     store = notes if notes is not None else {}
+
+    def save(a: SaveInput) -> str:
+        store[a.title] = a.body
+        return "saved"
+
     return [
         Tool("calculator", "Evaluate an arithmetic expression.", CalcInput, lambda a: str(safe_eval(a.expression))),
         Tool(
@@ -65,7 +72,7 @@ def build_demo_tools(notes: dict[str, str] | None = None) -> list[Tool]:
             "save_note",
             "Save a note. Changes data, so it needs approval.",
             SaveInput,
-            lambda a: store.__setitem__(a.title, a.body) or "saved",
+            save,
             read_only=False,
         ),
     ]

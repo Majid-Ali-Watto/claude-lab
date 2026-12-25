@@ -10,9 +10,11 @@ Coverage is meant to be **Strong** in every domain (my own judgment, not an offi
 | | System prompt, multi-turn history, stop reasons, stop sequences, thinking effort | `basic.py` | `options.py` |
 | | Streaming and cancelling | `streaming.py` | `runner.py` (`stream_agent`) |
 | | Structured output (JSON schema, strict tool, validation retry) | `structured.py` | `structured.py` |
-| | Images and PDFs | `multimodal.py` | |
+| | Images, PDFs, Files API, citations | `multimodal.py` | |
+| | Server tools: web search, web fetch, code execution | `server_tools.py`, `tools.py` (container, `pause_turn`) | |
 | | Batches (half price, async) | `batches.py` | |
 | | Authentication | `config.py` | `credentials.py`, `options.py` (`sdk_env`) |
+| | Refusals and server-side fallback | `client.py` (`send`), `basic.py` (`Reply.refused`) | |
 | | Error handling, retries, `retry-after`, fallback model | `resilience.py` | `runner.py` (`AgentRunError`), `options.py` |
 | Agents and Workflows (17%) | Tool-use loop (parallel calls, `pause_turn`, max turns) | `tools.py` | `runner.py` |
 | | Human approval for write tools | `tools.py` (`Approver`), `approvals.py` | `permissions.py`, `approvals.py` |
@@ -23,11 +25,12 @@ Coverage is meant to be **Strong** in every domain (my own judgment, not an offi
 | | Prompt caching (markers, TTL, hit report) | `caching.py` | |
 | | Token counting, history trimming, compaction, paging | `context.py` | |
 | Model Selection and Optimization (12%) | Model catalog, selection by task, cost estimate, budget | `common/models.py` | `options.py` (`model`, `effort`, `max_budget_usd`) |
-| | Usage and cost ledger | `common/usage.py` | `runner.py` (`cost_usd`) |
+| | Usage and cost ledger, spending cap | `common/usage.py` | `runner.py` (`cost_usd`), `options.py` (`max_budget_usd`) |
 | Eval, Testing, and Debugging (10%) | Code graders, model grader, repeats, model comparison | `evals/` | `evals/adapters.py` |
 | | Offline tests with a mock and a fake `query` | `tests/messages_api/` | `tests/agent_sdk/` |
 | Tools and MCP (10%) | Tool schemas from Pydantic, validation, errors as results | `tools.py` | `tools.py` (in-process MCP, annotations) |
 | | External MCP servers, allowed tool names | | `mcp_servers.py` |
+| | Building an MCP server: tools, resource, prompt (stdio) | | `stdio_server.py` |
 | Claude Code (8%) | Project agents, skill, command, CLAUDE.md, `setting_sources` | | `.claude/`, `options.py` |
 | | Hooks (PreToolUse guard, PostToolUse audit) | | `hooks.py` |
 | | Permission modes, allow/deny, `can_use_tool` | | `permissions.py`, `policy.py` |
@@ -35,6 +38,8 @@ Coverage is meant to be **Strong** in every domain (my own judgment, not an offi
 | | Safe arithmetic instead of `eval` | `demo_tools.py` | |
 | | Secret handling: `.env` 600, masked, API key blanked for SDK | `credentials.py` | `options.py` |
 
-## Not shown live
+## What was run live
 
-The Messages API runs against the mock unless `ANTHROPIC_API_KEY` is set, so real token counts, cache hits and batch timing are simulated. The SDK module was run live once (a one-turn `sdk ask`). Subagents, hooks, permissions, sessions and workflows are tested against a fake `query`, not yet run live, so try them with `claude-lab sdk subagents ...` before relying on them.
+The Agent SDK module was run live with Haiku on 2026-12-26: chat, session fork, subagents, the secrets hook, the plan-execute-review workflow, the MCP server and the smoke evals. Rewinding files was not.
+
+The Messages API module has only run against the mock, because no `ANTHROPIC_API_KEY` was available. Token counts, cache hits, web search, file uploads, refusal fallback and batch timing are simulated, so run `claude-lab messages ask`, `web`, `document` and `batch` once with a key before relying on them.

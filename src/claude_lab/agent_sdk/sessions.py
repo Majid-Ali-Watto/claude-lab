@@ -43,11 +43,12 @@ class Conversation:
             async for message in self._client.receive_response():
                 for event in translator.feed(message):
                     yield event
-        self.session_id = translator.result.session_id or self.session_id
+                self.session_id = translator.result.session_id or self.session_id
         # The CLI reports the running total of the session; a result here is the cost of this turn only.
-        total = max(translator.result.cost_usd, self._cost_so_far)  # a crashed turn can report 0
-        translator.result.cost_usd, self._cost_so_far = total - self._cost_so_far, total
-        yield AgentEvent("result", result=translator.result)
+        result = translator.finish()
+        total = max(result.cost_usd, self._cost_so_far)  # a crashed turn can report 0
+        result.cost_usd, self._cost_so_far = total - self._cost_so_far, total
+        yield AgentEvent("result", result=result)
 
     async def ask(self, prompt: str) -> AgentResult:
         result = AgentResult()

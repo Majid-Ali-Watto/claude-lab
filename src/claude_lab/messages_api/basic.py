@@ -9,7 +9,7 @@ from anthropic.types import Message
 from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
 from claude_lab.common.prompts import SystemPrompt
 from claude_lab.common.usage import CallUsage, UsageLedger
-from claude_lab.messages_api.client import Client
+from claude_lab.messages_api.client import Client, send
 from claude_lab.messages_api.events import Emit, LoopEvent, done_event, no_emit, retry_notifier
 from claude_lab.messages_api.resilience import RetryPolicy, call_with_fallback
 
@@ -21,7 +21,7 @@ def text_of(message: Message) -> str:
 
 def as_param(message: Message) -> dict[str, Any]:
     """An assistant reply as a request message. Blocks are sent back unchanged (thinking needs that)."""
-    return {"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in message.content]}
+    return {"role": "assistant", "content": [b.model_dump(by_alias=True, exclude_none=True) for b in message.content]}
 
 
 @dataclass
@@ -111,13 +111,13 @@ class Assistant:
         self.on_event(LoopEvent("turn", f"asking {self.model}, {len(self.history)} message(s) in context"))
         started = time.monotonic()
         message, model = call_with_fallback(
-            lambda m: self.client.messages.create(**self.request(self.history, m)),
+            lambda m: send(self.client, self.request(self.history, m), self.ledger),
             [self.model, *self.fallback_models],
             self.retry,
             notify=retry_notifier(self.on_event),
         )
         self.history.append(as_param(message))
-        usage = CallUsage.from_api(model, message.usage)
+        usage = CallUsage.from_message(model, message)
         self.ledger.add(usage)
         self.on_event(done_event(UsageLedger([usage]), started))
         return Reply(text_of(message), message, usage, model)

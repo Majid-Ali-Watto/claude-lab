@@ -52,7 +52,8 @@ def sdk_env(settings: Settings, mcp_servers: Collection[str] = ()) -> dict[str, 
     ANTHROPIC_API_KEY is blanked on purpose: if it were set, Claude Code would bill the API
     account instead of using the subscription. A server's token is passed only when that server is used.
     """
-    env = {"ANTHROPIC_API_KEY": ""}
+    # Subagents would otherwise run in the background: the turn ends first and a chat loses their answer.
+    env = {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
     if settings.sdk_token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = settings.sdk_token
     if AWAITDECISION in mcp_servers and settings.awaitdecision_token:

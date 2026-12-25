@@ -101,11 +101,20 @@ class MessageTranslator:
     def __init__(self) -> None:
         self.result = AgentResult()
         self._last_text = ""
+        self._finished = False
+
+    def finish(self) -> AgentResult:
+        """The result once the stream has ended. A stream without a result message is a failure, not an empty answer."""
+        if not self._finished:
+            self.result.is_error = True
+            self.result.errors = ["the session ended without a result"]
+        return self.result
 
     def feed(self, message: Any) -> list[AgentEvent]:
         events: list[AgentEvent] = []
         if isinstance(message, SystemMessage) and message.subtype == "init":
             data = message.data
+            self.result.session_id = data.get("session_id")
             events.append(
                 AgentEvent("start", text=str(data.get("model", "")), detail=f"{len(data.get('tools', []))} tools")
             )
@@ -134,6 +143,7 @@ class MessageTranslator:
                         )
                     )
         elif isinstance(message, ResultMessage):
+            self._finished = True
             r = self.result
             r.text = message.result or self._last_text
             r.session_id = message.session_id
@@ -180,7 +190,7 @@ async def stream_agent(
         async for message in query_fn(prompt=source, options=options):
             for event in translator.feed(message):
                 yield event
-    yield AgentEvent("result", result=translator.result)
+    yield AgentEvent("result", result=translator.finish())
 
 
 async def run_agent(prompt: str, config: AgentConfig, **kwargs: Any) -> AgentResult:

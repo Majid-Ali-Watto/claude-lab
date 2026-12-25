@@ -15,6 +15,7 @@ from claude_lab.common.models import DEFAULT_MODEL, resolve_model
 from claude_lab.common.usage import UsageLedger
 from claude_lab.errors import LabError
 from claude_lab.messages_api.client import Client
+from claude_lab.messages_api.context import COMPACT_AT_TOKENS, compact
 from claude_lab.messages_api.tools import ToolRegistry, approve_with, run_tool_loop
 from claude_lab.progress import Progress
 from claude_lab.ui import MODE_OPTIONS, MODEL_OPTIONS, ChatStatus, Pick, make_reader
@@ -27,7 +28,11 @@ SDK_COMMANDS = {
     "/help": "this list",
     "/exit": "leave (or Ctrl-D)",
 }
-MESSAGES_COMMANDS = {"/clear": "forget the conversation", **SDK_COMMANDS}
+MESSAGES_COMMANDS = {
+    "/clear": "forget the conversation",
+    "/compact": "replace the older turns with a summary (happens by itself in a long chat)",
+    **SDK_COMMANDS,
+}
 
 
 def _help(commands: dict[str, str]) -> str:
@@ -141,6 +146,9 @@ def messages_chat(
     *,
     model: str = DEFAULT_MODEL,
     system: str | None = None,
+    effort: str | None = None,
+    ledger: UsageLedger | None = None,
+    compact_at: int = COMPACT_AT_TOKENS,
     status: ChatStatus | None = None,
     read: Callable[[str], str] | None = None,
     out: Callable[[str], None] = print,
@@ -152,7 +160,21 @@ def messages_chat(
     read = read or make_reader(status, MESSAGES_COMMANDS)
     answer = answer or out
     history: list[dict[str, Any]] = []
-    ledger = UsageLedger()
+    ledger = ledger if ledger is not None else UsageLedger()
+
+    def shorten(*, automatic: bool = False) -> None:
+        try:
+            with progress.working():
+                shorter = compact(client, history, model=status.model, tools=registry.definitions(), ledger=ledger)
+        except (LabError, anthropic.APIError) as exc:  # the history is unchanged
+            out(f"error: could not compact: {exc}")
+        else:
+            if shorter is not history:
+                out(f"compacted {len(history)} messages to {len(shorter)}")
+                history[:] = shorter
+            elif not automatic:
+                out("nothing to compact yet")
+
     out(_help(MESSAGES_COMMANDS))
     while True:
         try:
@@ -173,24 +195,29 @@ def messages_chat(
         elif command == "/clear":
             history.clear()
             out("history cleared")
+        elif command == "/compact":
+            shorten()
         elif command == "/model":
-            if model := _choose_model(value, status, pick, out):
-                status.model = model
-                out(f"model: {model}")
-        elif error := _unknown_command(line):
-            out(error)
+            if chosen := _choose_model(value, status, pick, out):
+                status.model = chosen
+                out(f"model: {chosen}")
+        elif unknown := _unknown_command(line):
+            out(unknown)
         else:
             try:
                 with progress.working():
                     result = run_tool_loop(
                         client, registry, line, model=status.model, system=system, history=history, ledger=ledger,
-                        on_event=progress.loop_event, approve=approve_with(status.approvals),
+                        on_event=progress.loop_event, approve=approve_with(status.approvals), effort=effort,
                     )  # fmt: skip
             except (
                 LabError,
                 anthropic.APIError,
             ) as exc:  # one failed turn must not end the chat; it was cut off the history
                 out(f"error: {exc}")
+                continue
+            except KeyboardInterrupt:  # stops the turn, not the chat
+                out("interrupted; that turn was dropped")
                 continue
             answer(result.text)
             status.turns += 1
@@ -199,3 +226,5 @@ def messages_chat(
             except KeyError:  # a model outside the catalog has no price
                 pass
             out(f"-- {len(history)} message(s) in context")
+            if ledger.calls[-1].context_tokens > compact_at:
+                shorten(automatic=True)

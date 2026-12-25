@@ -7,12 +7,13 @@ cached, and an entry expires after 5 minutes (or 1 hour with ttl="1h") unless it
 """
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, get_model
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.messages_api.basic import Reply, text_of
-from claude_lab.messages_api.client import Client
+from claude_lab.messages_api.client import Client, send
 from claude_lab.messages_api.events import Emit, LoopEvent, no_emit, retry_notifier
 from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
 
@@ -23,7 +24,7 @@ def cache_marker(ttl: str | None = None) -> dict[str, str]:
 
 def cached_system(*stable_blocks: str, ttl: str | None = None) -> list[dict[str, Any]]:
     """System blocks with the cache marker on the last one, so all of them are cached."""
-    blocks = [{"type": "text", "text": t} for t in stable_blocks]
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": t} for t in stable_blocks]
     blocks[-1]["cache_control"] = cache_marker(ttl)
     return blocks
 
@@ -60,10 +61,11 @@ def ask_about_document(
     ttl: str | None = None,
     retry: RetryPolicy = DEFAULT_RETRY,
     on_event: Emit = no_emit,
+    ledger: UsageLedger | None = None,
 ) -> tuple[list[Reply], UsageLedger]:
     """Ask many questions about one document. The first call writes the cache; later calls read it."""
     system = cached_system(instructions, f"<document>\n{document}\n</document>", ttl=ttl)
-    ledger = UsageLedger()
+    ledger = ledger if ledger is not None else UsageLedger()
     replies = []
     for question in questions:
         request = {
@@ -73,8 +75,8 @@ def ask_about_document(
             "messages": [{"role": "user", "content": question}],  # the changing part comes last
         }
         on_event(LoopEvent("turn", f"asking {model}: {question[:60]}"))
-        message = call_with_retry(lambda r=request: client.messages.create(**r), retry, notify=retry_notifier(on_event))
-        usage = CallUsage.from_api(model, message.usage)
+        message = call_with_retry(partial(send, client, request, ledger), retry, notify=retry_notifier(on_event))
+        usage = CallUsage.from_message(model, message)
         ledger.add(usage)
         report = cache_report(usage)
         on_event(

@@ -110,6 +110,8 @@ def preview(tool: str, args: dict[str, Any]) -> list[tuple[str, str]]:
         out += [("yellow", "in every place it occurs")] if args.get("replace_all") else []
     elif tool == "Write":
         out = [("bold", str(args.get("file_path", ""))), *lines(args.get("content", ""), "+", "green")]
+    elif tool == "Plan":
+        out = [("", line) for line in str(args.get("plan", "")).splitlines()]
     else:
         out = [("", json.dumps(args, indent=2, ensure_ascii=False, default=str))]
     # Model-written text must not be able to move the cursor and repaint the question.

@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -19,7 +20,7 @@ from claude_lab.common.safety import redact, truncate_middle, wrap_untrusted
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.errors import LoopLimitError, UnusableReplyError
 from claude_lab.messages_api.basic import as_param, text_of
-from claude_lab.messages_api.client import Client
+from claude_lab.messages_api.client import Client, send
 from claude_lab.messages_api.events import Emit, LoopEvent, done_event, no_emit, retry_notifier
 from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
 
@@ -118,15 +119,18 @@ def run_tool_loop(
     ledger: UsageLedger | None = None,
     on_event: Emit | None = None,
     history: list[dict[str, Any]] | None = None,
+    server_tools: list[dict[str, Any]] | None = None,
+    effort: str | None = None,
 ) -> LoopResult:
     """Loop until the model stops asking for tools. Raises LoopLimitError after max_turns, and
     UnusableReplyError for a refusal or a reply cut off inside a tool call (its input is incomplete).
 
     first_tool_choice forces a tool on the first turn only: forcing it on every turn would never end.
     Of the catalog only Haiku accepts a forced tool; the others answer 400.
+    server_tools run at Anthropic (see server_tools.py); only the registry's tools run here.
     `history` makes it a chat: the turn is appended to that list in place, and cut back off it if the loop fails.
     """
-    ledger = ledger or UsageLedger()
+    ledger = ledger if ledger is not None else UsageLedger()
     emit = on_event or no_emit
     notify = retry_notifier(emit)
     started, first_call = time.monotonic(), len(ledger.calls)
@@ -134,22 +138,29 @@ def run_tool_loop(
     mark = len(messages)
     messages.append({"role": "user", "content": prompt})
     calls: list[ToolCall] = []
+    container: str | None = None
     try:
         for turn in range(1, max_turns + 1):
             request: dict[str, Any] = {
                 "model": model,
                 "max_tokens": max_tokens,
                 "messages": messages,
-                "tools": registry.definitions(),
+                "tools": [*(server_tools or []), *registry.definitions()],
                 "cache_control": {"type": "ephemeral"},  # each turn resends the whole prefix: read it from the cache
             }
             if system:
                 request["system"] = system
+            if effort:
+                request["output_config"] = {"effort": effort}
+            if container:
+                request["container"] = container
             if turn == 1 and first_tool_choice:
                 request["tool_choice"] = first_tool_choice
             emit(LoopEvent("turn", f"turn {turn}: asking {model}"))
-            message = call_with_retry(lambda r=request: client.messages.create(**r), retry, notify=notify)
-            ledger.add(CallUsage.from_api(model, message.usage))
+            message = call_with_retry(partial(send, client, request, ledger), retry, notify=notify)
+            ledger.add(CallUsage.from_message(model, message))
+            if message.container:  # where server tools run their code: the next request has to go on in it
+                container = message.container.id
             messages.append(as_param(message))
 
             if message.stop_reason == "pause_turn":  # a server-side tool is still working: send it back as is

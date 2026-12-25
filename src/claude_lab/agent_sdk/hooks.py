@@ -1,7 +1,10 @@
 """Hooks: your code runs at fixed points of the agent loop and can block, log or add context."""
 
+import json
+import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import HookMatcher
@@ -20,7 +23,7 @@ def _deny(reason: str) -> dict[str, Any]:
     }
 
 
-async def guard_tools(input_data: dict[str, Any], tool_use_id: str | None, context: Any) -> dict[str, Any]:
+async def guard_tools(input_data: Any, tool_use_id: str | None, context: Any) -> Any:
     """PreToolUse: refuse dangerous shell commands and any access to secrets files."""
     tool, args = input_data.get("tool_name", ""), input_data.get("tool_input", {})
     if tool == "Bash" and (reason := dangerous_bash_reason(args.get("command", ""))):
@@ -34,18 +37,25 @@ async def guard_tools(input_data: dict[str, Any], tool_use_id: str | None, conte
 
 @dataclass
 class AuditLog:
-    """PostToolUse: a record of every tool the agent used. Inputs are redacted before they are stored."""
+    """PostToolUse: a record of every tool the agent used. Inputs are redacted before they are stored.
 
+    With a path every entry is also appended to that file as a line of JSON, readable by the owner only.
+    """
+
+    path: Path | None = None
     entries: list[dict[str, Any]] = field(default_factory=list)
 
-    async def record(self, input_data: dict[str, Any], tool_use_id: str | None, context: Any) -> dict[str, Any]:
-        self.entries.append(
-            {
-                "time": time.time(),
-                "tool": input_data.get("tool_name"),
-                "input": redact(str(input_data.get("tool_input", {})))[:300],
-            }
-        )
+    async def record(self, input_data: Any, tool_use_id: str | None, context: Any) -> Any:
+        entry = {
+            "time": time.time(),
+            "session": input_data.get("session_id"),
+            "tool": input_data.get("tool_name"),
+            "input": redact(str(input_data.get("tool_input", {})))[:300],
+        }
+        self.entries.append(entry)
+        if self.path:
+            with os.fdopen(os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "a") as f:
+                f.write(json.dumps(entry) + "\n")
         return {}
 
     @property
@@ -55,6 +65,6 @@ class AuditLog:
 
 def default_hooks(audit: AuditLog | None = None) -> dict[str, list[HookMatcher]]:
     hooks: dict[str, list[HookMatcher]] = {"PreToolUse": [HookMatcher(matcher=None, hooks=[guard_tools])]}
-    if audit:
+    if audit is not None:
         hooks["PostToolUse"] = [HookMatcher(matcher=None, hooks=[audit.record])]
     return hooks

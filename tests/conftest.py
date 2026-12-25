@@ -1,15 +1,19 @@
 import pytest
 
-from claude_lab.config import Feature, Settings
+from claude_lab.config import Feature, Settings, get_settings
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch, tmp_path):
-    """Tests never see the developer's real keys or .env (Settings reads .env from the working directory)."""
+    """Tests never see the developer's real keys or .env."""
     monkeypatch.chdir(tmp_path)
-    lab = ("LAB_FEATURE", "LAB_MODEL", "LAB_MODE")
+    monkeypatch.setenv("LAB_ENV_FILE", str(tmp_path / ".env"))
+    lab = ("LAB_FEATURE", "LAB_MODEL", "LAB_MODE", "LAB_MAX_COST_USD", "LAB_AUDIT_LOG")
     for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWAITDECISION_TOKEN", *lab):
         monkeypatch.delenv(var, raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture

@@ -25,6 +25,7 @@ class ModelInfo:
     output_per_mtok: float
     cache_read_per_mtok: float
     context_window: int = 1_000_000
+    refusal_fallback: bool = True  # the API can re-run a refused request on another model (not for Haiku)
     long_prompt_multiplier: float = 1.0  # applied to every rate when the prompt is over LONG_PROMPT_TOKENS
 
     @property
@@ -39,12 +40,18 @@ class ModelInfo:
 
 
 CATALOG: dict[Tier, ModelInfo] = {
-    Tier.FAST: ModelInfo("claude-haiku-5-5", Tier.FAST, 0.10, 0.50, 0.01, long_prompt_multiplier=5.0),
+    Tier.FAST: ModelInfo(
+        "claude-haiku-5-5", Tier.FAST, 0.10, 0.50, 0.01, refusal_fallback=False, long_prompt_multiplier=5.0
+    ),
     Tier.BALANCED: ModelInfo("claude-sonnet-5-6", Tier.BALANCED, 2.0, 10.0, 0.10),
     Tier.CAPABLE: ModelInfo("claude-opus-5-6", Tier.CAPABLE, 4.0, 20.0, 0.20),
     Tier.FRONTIER: ModelInfo("claude-fable-5-2", Tier.FRONTIER, 8.0, 40.0, 0.20),
 }
+# Not offered for choosing, but a refused request can be answered (and billed) by it.
+FALLBACK_TARGET = ModelInfo("claude-opus-4-8", Tier.CAPABLE, 5.0, 25.0, 0.50, refusal_fallback=False)
 LONG_PROMPT_TOKENS = 100_000
+WEB_SEARCH_USD = 0.01  # per search, on top of the tokens
+BATCH_DISCOUNT = 0.5
 # Thinking counts toward max_tokens and these models think by default, so a small cap can cut a reply
 # off before any text. It is only a ceiling: unused tokens cost nothing.
 DEFAULT_MAX_TOKENS = 16_000
@@ -82,7 +89,7 @@ def select_model(task: TaskProfile) -> ModelInfo:
 
 
 def get_model(model_id: str) -> ModelInfo:
-    for info in CATALOG.values():
+    for info in (*CATALOG.values(), FALLBACK_TARGET):
         if info.id == model_id:
             return info
     raise KeyError(f"Unknown model {model_id!r}. Known: {[m.id for m in CATALOG.values()]}")

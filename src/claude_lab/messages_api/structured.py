@@ -10,6 +10,7 @@ A constrained reply is still checked, because a schema fixes the shape, not the 
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from anthropic import transform_schema
@@ -20,7 +21,7 @@ from claude_lab.common.models import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.errors import ValidationFailedError
 from claude_lab.messages_api.basic import as_param, text_of
-from claude_lab.messages_api.client import Client
+from claude_lab.messages_api.client import Client, send
 from claude_lab.messages_api.events import Emit, LoopEvent, no_emit, retry_notifier
 from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
 
@@ -41,16 +42,17 @@ def _extract[M: BaseModel](
     max_attempts: int,
     retry: RetryPolicy,
     emit: Emit,
+    ledger: UsageLedger | None,
 ) -> Extracted[M]:
-    ledger = UsageLedger()
+    ledger = ledger if ledger is not None else UsageLedger()
     messages = list(request["messages"])
     error = ""
     for attempt in range(1, max_attempts + 1):
         emit(LoopEvent("turn", f"attempt {attempt}/{max_attempts}: asking {request['model']} for {cls.__name__}"))
         message = call_with_retry(
-            lambda m=messages: client.messages.create(**{**request, "messages": m}), retry, notify=retry_notifier(emit)
+            partial(send, client, {**request, "messages": messages}, ledger), retry, notify=retry_notifier(emit)
         )
-        ledger.add(CallUsage.from_api(request["model"], message.usage))
+        ledger.add(CallUsage.from_message(request["model"], message))
         if message.stop_reason in ("max_tokens", "refusal", "schema_enforcement_failed"):
             raise ValidationFailedError(f"Model stopped with {message.stop_reason}; no usable output.")
         try:
@@ -75,6 +77,7 @@ def extract_json_schema[M: BaseModel](
     max_attempts: int = 3,
     retry: RetryPolicy = DEFAULT_RETRY,
     on_event: Emit = no_emit,
+    ledger: UsageLedger | None = None,
 ) -> Extracted[M]:
     request: dict[str, Any] = {
         "model": model,
@@ -91,7 +94,7 @@ def extract_json_schema[M: BaseModel](
             {"role": "user", "content": f"That failed validation: {error}\nReturn corrected JSON."},
         ]
 
-    return _extract(client, cls, request, lambda m: text_of(m), feedback, max_attempts, retry, on_event)
+    return _extract(client, cls, request, lambda m: text_of(m), feedback, max_attempts, retry, on_event, ledger)
 
 
 def extract_with_tool[M: BaseModel](
@@ -105,6 +108,7 @@ def extract_with_tool[M: BaseModel](
     max_attempts: int = 3,
     retry: RetryPolicy = DEFAULT_RETRY,
     on_event: Emit = no_emit,
+    ledger: UsageLedger | None = None,
 ) -> Extracted[M]:
     tool_name = f"record_{cls.__name__.lower()}"
     request: dict[str, Any] = {
@@ -136,7 +140,7 @@ def extract_with_tool[M: BaseModel](
         ]  # every call needs a result
         return [as_param(message), {"role": "user", "content": results or f"That failed: {error}"}]
 
-    return _extract(client, cls, request, read, feedback, max_attempts, retry, on_event)
+    return _extract(client, cls, request, read, feedback, max_attempts, retry, on_event, ledger)
 
 
 def parse_json_text(text: str) -> Any:

@@ -10,8 +10,10 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 
 import anthropic
+import httpx2 as httpx
 
 log = logging.getLogger(__name__)
 
@@ -21,11 +23,17 @@ class ErrorKind(StrEnum):
     FATAL = "fatal"
 
 
+_RETRYABLE_TYPES = ("overloaded_error", "api_error", "rate_limit_error", "timeout_error")
+
+
 def classify(exc: Exception) -> ErrorKind:
-    if isinstance(exc, anthropic.APIConnectionError):  # includes timeouts
+    # APIConnectionError includes timeouts; a stream that drops raises the plain transport error.
+    if isinstance(exc, anthropic.APIConnectionError | httpx.TransportError):
         return ErrorKind.RETRYABLE
-    if isinstance(exc, anthropic.APIStatusError) and (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
-        return ErrorKind.RETRYABLE
+    if isinstance(exc, anthropic.APIStatusError):
+        # An error event inside a stream has HTTP status 200, only its type tells what happened.
+        if exc.status_code in (408, 409, 429) or exc.status_code >= 500 or exc.type in _RETRYABLE_TYPES:
+            return ErrorKind.RETRYABLE
     return ErrorKind.FATAL
 
 
@@ -94,7 +102,7 @@ def call_with_fallback[T](
     last: Exception | None = None
     for model in models:
         try:
-            return call_with_retry(lambda m=model: make_call(m), policy, sleep=sleep, notify=notify), model
+            return call_with_retry(partial(make_call, model), policy, sleep=sleep, notify=notify), model
         except Exception as exc:
             if classify(exc) is ErrorKind.FATAL:
                 raise

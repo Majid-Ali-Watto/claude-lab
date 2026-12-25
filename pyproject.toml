@@ -8,6 +8,7 @@ dependencies = [
     "anthropic>=2.24.0",
     "claude-agent-sdk>=0.2.201",
     "httpx2>=2.18",
+    "mcp>=2.4,<3",
     "prompt-toolkit>=3.0.53",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
@@ -23,6 +24,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "mypy>=1.18",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.8",
@@ -32,6 +34,12 @@ dev = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+files = ["src"]
+python_version = "3.12"
+check_untyped_defs = true
+warn_unused_ignores = true
 
 [tool.ruff]
 line-length = 120
