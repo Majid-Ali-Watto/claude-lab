@@ -25,6 +25,19 @@ class Mode(StrEnum):
         return modes[(modes.index(self) + 1) % len(modes)]
 
 
+# The modes of Claude Code itself, for `sdk chat` and `sdk ask`. Shift+Tab goes through the first four.
+PERMISSION_MODES = {
+    "default": "asks before edits and commands",
+    "acceptEdits": "edits without asking, asks before commands",
+    "plan": "explores and makes a plan, changes nothing",
+    "auto": "a second model checks each action instead of you",
+    "dontAsk": "refuses whatever is not allowed by a rule",
+    "bypassPermissions": "asks nothing at all: only in a sandbox",
+}
+CYCLE = list(PERMISSION_MODES)[:4]
+SAME_AS = {Mode.READ_ONLY: "plan", Mode.ASK: "default", Mode.EDIT: "acceptEdits"}
+
+
 class Answer(StrEnum):
     ONCE = "once"
     ALWAYS = "always"

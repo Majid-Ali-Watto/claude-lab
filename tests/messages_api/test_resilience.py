@@ -101,3 +101,26 @@ def test_fallback_moves_to_next_model_only_for_retryable_errors(no_sleep):
 def test_retry_after_parsing():
     assert retry_after_seconds(api_error(429, retry_after=2.5)) == 2.5
     assert retry_after_seconds(ValueError()) is None
+
+
+def test_the_monthly_spend_cap_is_not_retried():
+    assert classify(api_error(429, error_code="enforced_spend_limit_reached")) is ErrorKind.FATAL
+    assert classify(api_error(429, error_code="ramp_limit_exceeded")) is ErrorKind.RETRYABLE
+
+
+def test_x_should_retry_header_decides():
+    error = api_error(500)
+    error.response.headers["x-should-retry"] = "false"
+    assert classify(error) is ErrorKind.FATAL
+    error = api_error(400)
+    error.response.headers["x-should-retry"] = "true"
+    assert classify(error) is ErrorKind.RETRYABLE
+
+
+def test_retry_after_is_never_shortened_and_a_very_long_one_gives_up():
+    waits = []
+    assert call_with_retry(flaky([api_error(429, retry_after=60)]), sleep=waits.append) == "ok"
+    assert waits == [60.0]
+    with pytest.raises(anthropic.RateLimitError):
+        call_with_retry(flaky([api_error(429, retry_after=3600)]), sleep=waits.append)
+    assert waits == [60.0]

@@ -95,6 +95,10 @@ def test_web_and_document_commands(mock_client, capsys, tmp_path):
     assert mock_client.calls[1]["messages"][0]["content"][0]["source"]["type"] == "file"
     assert mock_client.calls[1]["output_config"] == {"effort": "low"} and not mock_client.files.stored
     assert main(["messages", "document", "what?"]) == 1
+    assert main(["messages", "search", "text?", "--file", "a.txt", "--grounding", "retrieve", "-q"]) == 0
+    assert main(["messages", "search", "text?"]) == 1
+    assert main(["messages", "remember", "hi", "-q"]) == 0
+    assert main(["messages", "hosted", "hi", "-q"]) == 1  # not on the mock
     assert main(["messages", "document", "what?", "--file", "none.txt"]) == 1
     assert "none.txt" in capsys.readouterr().err
 
@@ -157,11 +161,51 @@ def test_workflow_changes_nothing_without_a_yes(monkeypatch, capsys):
     assert len(seen) == 1 and "the plan" in captured.out and "not approved" in captured.err
 
 
-def test_sdk_options_reach_the_agent(monkeypatch):
-    seen = workflow(monkeypatch, AgentResult(text="ok"))
+@pytest.fixture
+def asked(monkeypatch):
+    """The configs of `sdk ask` runs, with a fake conversation."""
+    from claude_lab.agent_sdk import sessions
+
+    seen = []
+
+    class Fake:
+        def __init__(self, config):
+            seen.append(config)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def stream(self, prompt):
+            yield AgentEvent("result", result=AgentResult(text="ok"))
+
+    monkeypatch.setattr(sessions, "Conversation", Fake)
+    monkeypatch.setenv("LAB_FEATURE", "sdk")
+    get_settings.cache_clear()
+    return seen
+
+
+def test_sdk_ask_has_the_defaults_of_claude_code(asked, monkeypatch):
+    assert main(["sdk", "ask", "hi", "-q"]) == 0
+    c = asked[0]
+    assert c.like_claude_code and c.system_prompt["preset"] == "claude_code" and c.setting_sources is None
+    assert (c.model, c.permission_mode, c.max_turns, c.max_budget_usd, c.hooks, c.can_use_tool) == (None,) * 6
+    assert main(["sdk", "ask", "hi", "-q", "--mode", "read-only", "-c"]) == 0
+    assert asked[1].permission_mode == "plan" and asked[1].continue_last
+    assert main(["sdk", "ask", "hi", "-q", "--permission-mode", "auto"]) == 0 and asked[2].permission_mode == "auto"
+    monkeypatch.setenv("LAB_MODEL", "opus")
+    monkeypatch.setenv("LAB_AUDIT_LOG", "audit.jsonl")
+    get_settings.cache_clear()
+    assert main(["sdk", "ask", "hi", "-q"]) == 0
+    assert asked[3].model == "claude-opus-5-6" and "PostToolUse" in asked[3].hooks
+
+
+def test_sdk_options_reach_the_agent(asked):
     args = ["--resume", "s-1", "--fork", "--max-turns", "3", "--max-cost", "0.2", "--effort", "low", "-q"]
     assert main(["sdk", "ask", "hi", *args]) == 0
-    c = seen[0]
+    c = asked[0]
     assert (c.resume, c.fork_session, c.max_turns, c.max_budget_usd, c.effort) == ("s-1", True, 3, 0.2, "low")
 
 
@@ -182,3 +226,11 @@ def test_evals_with_own_cases_and_model(mock_client, capsys, tmp_path):
 
 def test_datasets_are_in_the_package():
     assert (Path(config.__file__).parent / "evals" / "datasets" / "smoke.jsonl").is_file()
+
+
+def test_batch_that_could_pass_the_cap_is_not_sent(mock_client, capsys, tmp_path):
+    (tmp_path / "p.txt").write_text("one\ntwo\n")
+    command = ["messages", "batch", "--file", "p.txt", "-q", "--model", "opus"]
+    assert main([*command, "--max-cost", "0.1"]) == 1
+    assert "could cost up to" in capsys.readouterr().err
+    assert main([*command, "--max-cost", "1"]) == 0

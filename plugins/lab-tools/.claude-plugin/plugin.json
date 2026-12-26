@@ -1,0 +1,6 @@
+{
+  "name": "lab-tools",
+  "version": "0.1.0",
+  "description": "Choose the right way to extend Claude, and keep lock files out of hand edits",
+  "author": { "name": "Majid Ali" }
+}

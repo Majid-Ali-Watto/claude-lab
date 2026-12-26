@@ -3,6 +3,9 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
+from claude_lab.agent_sdk.options import AgentConfig
+from claude_lab.agent_sdk.runner import AgentResult
+from claude_lab.evals import adapters
 from claude_lab.evals import graders as g
 from claude_lab.evals.adapters import messages_responder
 from claude_lab.evals.graders import EvalOutput
@@ -87,3 +90,24 @@ def test_compare_runs_the_same_cases_on_each_setup():
         and result["big"].pass_rate == 0
         and result["big"].cost_usd > result["cheap"].cost_usd
     )
+
+
+def test_the_spending_cap_covers_the_whole_run():
+    cases = [EvalCase(str(i), "p", (g.contains("reply"),)) for i in range(3)]
+    mock = MockAnthropic()
+    report = run_evals(cases, messages_responder(mock, model="claude-haiku-5-5", max_cost_usd=1e-9))
+    assert len(mock.calls) == 1 and [r.passed for r in report.results] == [True, False, False]
+    assert "Spending cap" in report.results[1].error
+
+
+def test_the_spending_cap_covers_the_whole_sdk_run(monkeypatch):
+    budgets = []
+
+    def fake_run(prompt, config):
+        budgets.append(config.max_budget_usd)
+        return AgentResult(text="ok", cost_usd=0.3, subtype="success")
+
+    monkeypatch.setattr(adapters, "run_agent_sync", fake_run)
+    cases = [EvalCase(str(i), "p", (g.contains("ok"),)) for i in range(3)]
+    report = run_evals(cases, adapters.sdk_responder(AgentConfig(max_budget_usd=0.5)))
+    assert budgets == [0.5, pytest.approx(0.2)] and [r.passed for r in report.results] == [True, True, False]

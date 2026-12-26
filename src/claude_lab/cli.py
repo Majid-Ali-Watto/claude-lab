@@ -9,7 +9,9 @@ import os
 import shutil
 import sys
 import time
+import warnings
 from dataclasses import replace
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ import anthropic
 import httpx2 as httpx
 from pydantic import BaseModel
 
-from claude_lab.approvals import Approvals, Mode
+from claude_lab.approvals import PERMISSION_MODES, SAME_AS, Approvals, Mode
 from claude_lab.common.models import DEFAULT_MAX_TOKENS, resolve_model
 from claude_lab.common.prompts import TRIAGE_PROMPT
 from claude_lab.common.safety import mask, redact, wrap_untrusted
@@ -32,9 +34,11 @@ from claude_lab.ui import (
     MODEL_OPTIONS,
     ChatStatus,
     ask_approval,
+    ask_text,
     is_tty,
     pick,
     show_answer,
+    show_call,
     show_json,
     show_table,
 )
@@ -87,6 +91,11 @@ def cmd_mode(a: argparse.Namespace) -> None:
     print(f"default mode: {mode} ({mode.about})")
 
 
+def _full_screen(a: argparse.Namespace) -> bool:
+    """Log lines (-v) would be written across the screen."""
+    return is_tty() and os.environ.get("TERM") != "dumb" and not (a.plain or a.quiet or a.verbose)
+
+
 def _approvals(a: argparse.Namespace, progress: Progress) -> Approvals:
     def ask(tool, args, is_edit):
         with progress.paused():
@@ -108,7 +117,17 @@ def _max_cost(a: argparse.Namespace) -> float:
 
 
 def cmd_messages(a: argparse.Namespace) -> int | None:
-    from claude_lab.messages_api import caching, demo_tools, multimodal, server_tools, structured, tools
+    from claude_lab.messages_api import (
+        caching,
+        demo_tools,
+        hosted,
+        memory,
+        multimodal,
+        retrieval,
+        server_tools,
+        structured,
+        tools,
+    )  # fmt: skip
     from claude_lab.messages_api import client as client_mod
     from claude_lab.messages_api.basic import Assistant
     from claude_lab.messages_api.events import LoopEvent, done_event
@@ -128,11 +147,28 @@ def cmd_messages(a: argparse.Namespace) -> int | None:
         from claude_lab.chat import messages_chat
 
         status = ChatStatus(model, approvals=approvals)
-        progress.banner("claude-lab · Messages API chat", tools=", ".join(registry.names()))
-        messages_chat(
-            client, registry, progress, system="Answer briefly.", status=status, answer=show_answer, ledger=ledger,
-            effort=a.effort,
-        )  # fmt: skip
+        chat = partial(
+            messages_chat, client, registry, system="Answer briefly.", status=status, ledger=ledger, effort=a.effort
+        )
+        if _full_screen(a):
+            from claude_lab.tui import ChatApp, run_chat
+
+            async def on_screen(app: ChatApp) -> None:
+                approvals.ask = app.approve
+                await asyncio.to_thread(
+                    chat,
+                    app.progress,
+                    out=app.out,
+                    answer=app.answer,
+                    pick=app.choose,
+                    reader=app.reader,
+                    run=app.run_lab,
+                )
+
+            run_chat(on_screen)
+        else:
+            progress.banner("claude-lab · Messages API chat", tools=", ".join(registry.names()))
+            chat(progress, answer=show_answer)
         print(f"session total: {ledger.summary()}", file=sys.stderr)
     elif a.action == "ask":
         bot = Assistant(client, model=model, system="Answer briefly.", effort=a.effort, ledger=ledger, on_event=emit)
@@ -219,6 +255,36 @@ def cmd_messages(a: argparse.Namespace) -> int | None:
             raise LabError("the model refused to answer")
         cited = "\n".join(f"- {line}" for line in multimodal.citations(reply.message))
         show_answer(reply.text + (f"\n\nCited:\n{cited}" if cited else ""))
+    elif a.action == "search":
+        if not a.file:
+            raise InputError("name at least one text file with --file")
+        with progress.working():
+            grounded = retrieval.answer(
+                client, retrieval.read_texts(a.file), a.text, mode=a.grounding, model=model, ledger=ledger,
+                on_event=emit,
+            )  # fmt: skip
+        cited = "\n".join(f"- {line}" for line in grounded.cited)
+        show_answer(grounded.text + (f"\n\nCited:\n{cited}" if cited else ""))
+    elif a.action == "remember":
+        with progress.working():
+            text = tools.run_tool_loop(
+                client, tools.ToolRegistry([memory.memory_tool(memory.default_memory_path())]), a.text, model=model,
+                system=memory.SYSTEM, on_event=emit, ledger=ledger, effort=a.effort,
+                approve=memory.free_to_read(tools.approve_with(approvals)),
+            ).text  # fmt: skip
+        show_answer(text)
+    elif a.action == "hosted":
+        if client_mod.is_mock(client):
+            raise LabError("Managed Agents need a real ANTHROPIC_API_KEY, the mock does not have them.")
+        with progress.working():
+            agent = hosted.setup(client, model=model, saved=memory.default_memory_path().parent / "hosted-agent.json")
+            done = hosted.run(
+                client, agent, a.text, max_cost_usd=_max_cost(a), on_event=emit,
+                approve=lambda name, args: approvals.refusal(name, args, is_edit=True) is None,
+            )  # fmt: skip
+        show_answer(done.text)
+        if done.stop_reason != "end_turn":
+            raise LabError(f"the task is not finished ({done.stop_reason})")
     elif a.action == "batch":
         return _run_batch(a, client, model, emit)
     return None
@@ -241,6 +307,16 @@ def _run_batch(a: argparse.Namespace, client, model: str, emit) -> int:
             )
             for i, p in enumerate(prompts, 1)
         ]
+        try:
+            worst, cap = batches.worst_case_usd(items), _max_cost(a)
+        except KeyError:
+            emit(LoopEvent("note", f"no known price for {model}: the spending cap is not enforced"))
+        else:
+            if worst > cap:
+                raise BudgetExceededError(
+                    f"This batch could cost up to ~${worst:.2f}, the cap is ${cap:.2f}. "
+                    "Use fewer lines or raise it with --max-cost or LAB_MAX_COST_USD."
+                )
         batch_id = batches.submit(client, items)
     # Shown even with --quiet: without the id a paid batch is lost when this command is stopped.
     print(f"batch {batch_id}, waiting (Ctrl-C is safe: continue with --batch-id {batch_id})", file=sys.stderr)
@@ -263,6 +339,9 @@ def cmd_sdk(a: argparse.Namespace) -> int | None:
 
     settings = get_settings()
     audit = AuditLog(settings.lab_audit_log.expanduser() if settings.lab_audit_log else None)
+    if a.action in ("chat", "ask"):
+        _like_claude_code(a, audit)
+        return None
     config = AgentConfig(
         allowed_tools=["Read", "Grep", "Glob", *(tools.tool_id(n) for n in tools.READ_ONLY_TOOL_NAMES)],
         mcp_servers={tools.SERVER_NAME: tools.lab_server()},
@@ -270,7 +349,7 @@ def cmd_sdk(a: argparse.Namespace) -> int | None:
         # These need a screen the lab does not have; plan mode would also differ from the mode shown.
         disallowed_tools=["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"],
         max_budget_usd=_max_cost(a),
-        max_turns=a.max_turns,
+        max_turns=a.max_turns or 20,
         effort=a.effort,
         resume=a.resume,
         fork_session=a.fork,
@@ -284,7 +363,7 @@ def cmd_sdk(a: argparse.Namespace) -> int | None:
         config.allowed_tools += mcp_servers.allowed_tools(
             mcp_servers.AWAITDECISION, mcp_servers.AWAITDECISION_READ_TOOLS
         )
-    config.model = model = resolve_model(a.model or get_settings().lab_model)
+    config.model = resolve_model(a.model or get_settings().lab_model)
     progress = Progress(enabled=not a.quiet)
     approvals = _approvals(a, progress)
     # Every call goes through the policy, so a mode change applies at once. An allow rule would bypass it.
@@ -292,23 +371,6 @@ def cmd_sdk(a: argparse.Namespace) -> int | None:
     config.permission_mode = "default"
     config.can_use_tool = make_can_use_tool(PermissionPolicy(Path.cwd(), free_tools, approvals))
 
-    if a.action == "chat":
-        from claude_lab.agent_sdk.sessions import Conversation
-        from claude_lab.chat import sdk_chat
-
-        async def chat() -> None:
-            status = ChatStatus(model, approvals=approvals)
-            async with Conversation(config) as conversation:
-                try:
-                    await sdk_chat(conversation, progress, status=status, answer=show_answer)
-                finally:  # also after Ctrl-C
-                    print(f"session total: ${status.cost:.4f}", file=sys.stderr)
-                    if conversation.session_id:
-                        print(f"continue with: claude-lab sdk chat --resume {conversation.session_id}", file=sys.stderr)
-
-        progress.banner("claude-lab · Agent SDK chat", folder=str(Path.cwd()))
-        asyncio.run(chat())
-        return None
     if a.action == "workflow":
         return _run_workflow(a, config, free_tools, approvals, progress)
 
@@ -325,8 +387,88 @@ def cmd_sdk(a: argparse.Namespace) -> int | None:
     return None
 
 
+def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
+    """`sdk chat` and `sdk ask`: the prompt, tools, settings, login and permission questions of the `claude` command."""
+    from claude_agent_sdk import CanUseToolShadowedWarning, HookMatcher
+
+    from claude_lab.agent_sdk.claude_code import PermissionPrompt, claude_code_config, is_trusted
+    from claude_lab.agent_sdk.runner import AgentResult
+    from claude_lab.agent_sdk.sessions import Conversation
+    from claude_lab.chat import sdk_chat
+
+    warnings.simplefilter("ignore", CanUseToolShadowedWarning)  # Claude's questions come here in every mode
+    settings, progress = get_settings(), Progress(enabled=not a.quiet)
+    model = a.model or (settings.lab_model if "lab_model" in settings.model_fields_set else None)
+    mode = a.permission_mode or (SAME_AS[a.mode] if a.mode else None)
+    if not mode and settings.lab_mode is not Mode.ASK:  # "ask" leaves it to the settings of Claude Code
+        mode = SAME_AS[settings.lab_mode]
+    config = claude_code_config(
+        model=resolve_model(model) if model else None,
+        permission_mode=mode,
+        effort=a.effort,
+        max_turns=a.max_turns,
+        max_budget_usd=a.max_cost,
+        resume=a.resume,
+        fork_session=a.fork,
+        continue_last=a.continue_last,
+        partial_messages=progress.live,
+        hooks={"PostToolUse": [HookMatcher(matcher=None, hooks=[audit.record])]} if audit.path else None,
+    )
+    if is_tty():  # without a terminal, what needs a yes is refused, as in `claude -p`
+        config.can_use_tool = PermissionPrompt(pick, ask_text, show_call, progress.paused).decide
+
+    async def ask() -> AgentResult:
+        result = AgentResult()
+        async with Conversation(config) as conversation:
+            async for event in conversation.stream(a.text):
+                progress.agent_event(event)
+                result = event.result or result
+        return result
+
+    status, session_id = ChatStatus(config.model or "claude", effort=a.effort), None
+
+    async def chat(progress: Progress = progress, **screen: Any) -> None:
+        nonlocal session_id
+        functions: dict[str, Any] = {"answer": show_answer} | screen
+        async with Conversation(config) as conversation:
+            try:
+                await sdk_chat(conversation, progress, status=status, **functions)
+            finally:  # also after Ctrl-C
+                session_id = conversation.session_id
+
+    async def on_screen(app: Any) -> None:
+        config.partial_messages = True
+        config.can_use_tool = PermissionPrompt(app.pick, app.write, app.show, app.progress.paused).decide
+        await chat(app.progress, out=app.out, answer=app.answer, pick=app.choose, reader=app.reader, run=app.run_lab)
+
+    if a.action == "chat":
+        if is_tty() and not is_trusted(Path.cwd()):
+            question = (
+                "Do you trust this folder? Its settings can run commands. (To save the answer, run `claude` here once.)"
+            )
+            if not pick(question, [(True, "Yes, for this chat"), (False, "No, leave")], True):
+                raise LabError("nothing was started: the folder is not trusted")
+        try:
+            if _full_screen(a):
+                from claude_lab.tui import run_chat
+
+                run_chat(on_screen, sessions=True)
+            else:
+                progress.banner("claude-lab · Claude Code through the Agent SDK", folder=str(Path.cwd()))
+                asyncio.run(chat())
+        finally:
+            print(f"session total: ${status.cost:.4f}", file=sys.stderr)
+            if session_id:
+                print(f"continue with: claude-lab sdk chat --resume {session_id}", file=sys.stderr)
+        return
+    with progress.working():
+        result = asyncio.run(ask())
+    show_answer(result.raise_for_error().text)
+
+
 def _run_workflow(a: argparse.Namespace, config, free_tools, approvals: Approvals, progress: Progress) -> int:
     """Plan, your approval, execute, review, under one spending cap. Exit code 1 on a failed review."""
+    from claude_lab.agent_sdk.hooks import RequireTests
     from claude_lab.agent_sdk.runner import AgentResult, stream_agent
     from claude_lab.agent_sdk.workflows import plan_execute_review
 
@@ -349,10 +491,11 @@ def _run_workflow(a: argparse.Namespace, config, free_tools, approvals: Approval
 
     # Planning and reviewing cannot change anything: no approval callback, only the reading tools.
     looking = replace(config, can_use_tool=None, permission_mode="dontAsk", allowed_tools=list(free_tools))
+    working = replace(config, hooks=RequireTests().add_to(config.hooks))
     with progress.working():
         done = asyncio.run(
             plan_execute_review(
-                a.text, plan_config=looking, execute_config=config, review_config=looking, approve=approve, runner=step
+                a.text, plan_config=looking, execute_config=working, review_config=looking, approve=approve, runner=step
             )
         )
     if not done.approved:
@@ -376,27 +519,64 @@ def cmd_sessions(a: argparse.Namespace) -> None:
         print(f"{s.session_id}  {when}  {redact(' '.join(s.summary.split()))[:80]}")
 
 
-def cmd_mcp_server(_: argparse.Namespace) -> None:
+def cmd_mcp_server(a: argparse.Namespace) -> None:
+    if a.http:
+        from claude_lab.agent_sdk.http_server import serve
+
+        return serve(get_settings().mcp_token, port=a.port, public_url=a.public_url)
     from claude_lab.agent_sdk.stdio_server import server
 
     server.run("stdio")
 
 
+def cmd_proxy(a: argparse.Namespace) -> None:
+    import uvicorn
+
+    from claude_lab.messages_api.client import get_client
+    from claude_lab.messages_api.key_proxy import build_app
+
+    model = resolve_model(a.model or get_settings().lab_model)
+    app = build_app(get_client(), {get_settings().proxy_token: "lab"}, model=model, user_cap_usd=_max_cost(a))
+    uvicorn.run(app, host="127.0.0.1", port=a.port)
+
+
+def cmd_traces(a: argparse.Namespace) -> int:
+    from claude_lab.evals.diagnosis import SAMPLES, diagnose
+
+    findings = 0
+    for path in a.files or sorted(SAMPLES.glob("*.json")):
+        print(path.stem)
+        for f in diagnose(json.loads(path.read_text())):
+            findings += 1
+            print(f"  {f.layer}: {f.problem}\n    fix: {f.fix}")
+    return 1 if findings and a.files else 0
+
+
 def cmd_evals(a: argparse.Namespace) -> int:
     """Exit code 1 when a case fails, so a script or CI can gate on it. The echo mock fails by design."""
+    from claude_lab.common.prompts import load_prompt
     from claude_lab.evals import adapters
-    from claude_lab.evals.runner import load_cases, run_evals
+    from claude_lab.evals.runner import compare_with_baseline, load_cases, run_evals, save_baseline
 
-    cases = load_cases(a.dataset or Path(__file__).parent / "evals" / "datasets" / "smoke.jsonl")
+    datasets = Path(__file__).parent / "evals" / "datasets"
+    mock = a.backend == "messages" and get_settings().use_mock
     model = resolve_model(a.model or get_settings().lab_model)
+    if a.calibrate_judge:
+        return _calibrate_judge(a, datasets / "judge_labels.jsonl", mock)
+    if mock and (a.save_baseline or a.baseline):
+        raise InputError("A baseline needs real answers. Set ANTHROPIC_API_KEY or use --backend sdk.")
+    system = load_prompt(a.prompt, categories="bug, feature, question, unclear") if a.prompt else None
+    cases = load_cases(a.dataset or datasets / ("triage.jsonl" if a.prompt else "smoke.jsonl"))
     if a.backend == "sdk":
         from claude_lab.agent_sdk.options import AgentConfig
 
-        respond = adapters.sdk_responder(AgentConfig(model=model, max_turns=2))
+        respond = adapters.sdk_responder(
+            AgentConfig(model=model, system_prompt=system, max_turns=2, max_budget_usd=_max_cost(a))
+        )
     else:
         from claude_lab.messages_api.client import get_client
 
-        respond = adapters.messages_responder(get_client(), model=model)
+        respond = adapters.messages_responder(get_client(), model=model, system=system, max_cost_usd=_max_cost(a))
     report = run_evals(cases, respond, repeats=a.repeats)
     for r in report.results:
         print(
@@ -405,8 +585,27 @@ def cmd_evals(a: argparse.Namespace) -> int:
             r.error or "; ".join(g.detail for g in r.grades if not g.passed),
         )
     print(report.summary())
-    mock = a.backend == "messages" and get_settings().use_mock
+    if a.save_baseline:
+        save_baseline(report, a.save_baseline, model=model, prompt=a.prompt)
+    if a.baseline:  # gate on what got worse: a case that never passed does not block a release
+        changes = compare_with_baseline(report, a.baseline)
+        print(f"better: {'; '.join(changes.better) or 'none'}\nworse: {'; '.join(changes.worse) or 'none'}")
+        return 1 if changes.worse else 0
     return 1 if report.failures() and not mock else 0
+
+
+def _calibrate_judge(a: argparse.Namespace, default: Path, mock: bool) -> int:
+    from claude_lab.evals.calibration import calibrate, load_labels
+    from claude_lab.messages_api.client import get_client
+
+    if a.backend != "messages":
+        raise InputError("The judge runs on the Messages API: add --backend messages.")
+    options = {"model": resolve_model(a.model)} if a.model else {}
+    result = calibrate(get_client(), load_labels(a.dataset or default), **options)
+    print("\n".join([*result.disagreements, result.summary(), *(f"not ready: {p}" for p in result.problems())]))
+    if mock:
+        print("The mock was the judge, so these numbers mean nothing.")
+    return 1 if result.problems() and not mock else 0
 
 
 def _positive(kind: type) -> Any:
@@ -421,14 +620,15 @@ def _positive(kind: type) -> Any:
 
 
 def _add_choices(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--plain", action="store_true", help="chat: line by line, without the full screen")
     parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help="how much to think")
     parser.add_argument("--max-cost", type=_positive(float), metavar="USD", help="spending cap (LAB_MAX_COST_USD)")
-    parser.add_argument("--model", help="haiku, sonnet, opus, fable or a full id (default: see `claude-lab info`)")
+    parser.add_argument("--model", help="opus, opus-5-5 or a full id (default: see `claude-lab info`)")
     about = "; ".join(f"{m}: {m.about}" for m in Mode)
     parser.add_argument("--mode", type=Mode, choices=list(Mode), help=f"{about} (default: see `claude-lab info`)")
 
 
-MESSAGE_ACTIONS = ("ask", "stream", "extract", "tools", "cache", "web", "document")
+MESSAGE_ACTIONS = ("ask", "stream", "extract", "tools", "cache", "web", "document", "search", "remember", "hosted")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -438,7 +638,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="show the active feature and credentials").set_defaults(run=cmd_info)
     d = sub.add_parser("model", help="show the models and pick the default one")
-    d.add_argument("name", nargs="?", help="haiku, sonnet, opus, fable or a full id; leave out to pick from a list")
+    d.add_argument("name", nargs="?", help="opus, opus-5-5 or a full id; leave out to pick from a list")
     d.set_defaults(run=cmd_model)
     d = sub.add_parser("mode", help="pick the default approval mode")
     d.add_argument("name", nargs="?", type=Mode, choices=list(Mode), help="leave out to pick from a list")
@@ -450,7 +650,10 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("messages", help="Messages API demos (LAB_FEATURE=messages_api)")
     m.add_argument("action", choices=[*MESSAGE_ACTIONS, "chat", "batch"])
     m.add_argument("text", nargs="?", default="", help="the message (not needed for chat and batch)")
-    m.add_argument("--file", type=Path, action="append", help="document: image, PDF or text; batch: prompts")
+    m.add_argument(
+        "--file", type=Path, action="append", help="document: image, PDF or text; search: text; batch: prompts"
+    )
+    m.add_argument("--grounding", choices=["full", "retrieve"], help="search: send all text or only what fits")
     m.add_argument("--upload", action="store_true", help="document: send with the Files API, not inside the request")
     m.add_argument("--domain", action="append", help="web: use only this site (repeat for more)")
     m.add_argument("--batch-id", help="batch: wait for one that was sent earlier")
@@ -463,19 +666,42 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-q", "--quiet", action="store_true", help="hide progress lines")
     s.add_argument("--resume", metavar="ID", help="continue an earlier session (see: claude-lab sessions)")
     s.add_argument("--fork", action="store_true", help="with --resume: continue in a copy")
-    s.add_argument("--max-turns", type=_positive(int), default=20, help="agent steps for one message (default: 20)")
+    s.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="continue the newest session")
+    s.add_argument(
+        "--max-turns", type=_positive(int), help="agent steps for one message (chat, ask: no limit; else 20)"
+    )
+    s.add_argument(
+        "--permission-mode", choices=list(PERMISSION_MODES), help="chat and ask: a mode of Claude Code itself"
+    )
     _add_choices(s)
     s.set_defaults(run=cmd_sdk, feature=Feature.SDK)
     e = sub.add_parser("evals", help="run the smoke evals against the active feature")
     e.add_argument("--backend", choices=["messages", "sdk"], default=None)
     e.add_argument("--repeats", type=_positive(int), default=1)
     e.add_argument("--model", help="the model to score (default: see `claude-lab info`)")
-    e.add_argument("--dataset", type=Path, help="your own cases, one JSON object on each line")
+    e.add_argument("--max-cost", type=_positive(float), metavar="USD", help="spending cap (LAB_MAX_COST_USD)")
+    e.add_argument("--dataset", type=Path, help="your own cases (or judge labels), one JSON object on each line")
+    e.add_argument("--prompt", metavar="NAME", help="score a prompt version, such as triage_v1, on the triage cases")
+    e.add_argument("--save-baseline", type=Path, metavar="FILE", help="keep the pass rate of every case")
+    e.add_argument("--baseline", type=Path, metavar="FILE", help="exit 1 only if a case got worse than in FILE")
+    e.add_argument("--calibrate-judge", action="store_true", help="compare the model judge with labels from people")
     e.set_defaults(run=cmd_evals)
     r = sub.add_parser("sessions", help="list the agent sessions of this folder, to continue one with --resume")
     r.add_argument("--limit", type=_positive(int), default=10)
     r.set_defaults(run=cmd_sessions)
-    sub.add_parser("mcp-server", help="serve the lab's tools over MCP (stdio)").set_defaults(run=cmd_mcp_server)
+    t = sub.add_parser("traces", help="diagnose recorded runs (default: the broken samples of the lab)")
+    t.add_argument("files", nargs="*", type=Path, help='JSON files: {"stop_reason": ..., "messages": [...]}')
+    t.set_defaults(run=cmd_traces)
+    x = sub.add_parser("proxy", help="a small server that keeps the API key away from the browser")
+    x.add_argument("--port", type=_positive(int), default=8766)
+    x.add_argument("--model", help="the model to use (default: see `claude-lab info`)")
+    x.add_argument("--max-cost", type=_positive(float), metavar="USD", help="spending cap (LAB_MAX_COST_USD)")
+    x.set_defaults(run=cmd_proxy, feature=Feature.MESSAGES_API)
+    v = sub.add_parser("mcp-server", help="serve the lab's tools over MCP (stdio, or --http with a token)")
+    v.add_argument("--http", action="store_true", help="on http://127.0.0.1:PORT/mcp, with LAB_MCP_TOKEN as the token")
+    v.add_argument("--port", type=_positive(int), default=8765)
+    v.add_argument("--public-url", metavar="URL", help="the https address of the proxy in front of this server")
+    v.set_defaults(run=cmd_mcp_server)
     return p
 
 
@@ -487,9 +713,7 @@ def main(argv: list[str] | None = None) -> int:
         print(redact(f"error: {exc}"), file=sys.stderr)
         return 1
     if not argv and is_tty():
-        from claude_lab.menu import run_menu
-
-        return run_menu(main)
+        argv = ["sdk" if get_settings().lab_feature is Feature.SDK else "messages", "chat"]
     parser = build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.ERROR, format="%(levelname)s %(message)s")

@@ -31,6 +31,11 @@ def classify(exc: Exception) -> ErrorKind:
     if isinstance(exc, anthropic.APIConnectionError | httpx.TransportError):
         return ErrorKind.RETRYABLE
     if isinstance(exc, anthropic.APIStatusError):
+        # The monthly spend cap is a 429 too, but it fails until the cap is raised or the month ends.
+        if exc.error_code == "enforced_spend_limit_reached":
+            return ErrorKind.FATAL
+        if (should_retry := exc.response.headers.get("x-should-retry")) in ("true", "false"):
+            return ErrorKind.RETRYABLE if should_retry == "true" else ErrorKind.FATAL
         # An error event inside a stream has HTTP status 200, only its type tells what happened.
         if exc.status_code in (408, 409, 429) or exc.status_code >= 500 or exc.type in _RETRYABLE_TYPES:
             return ErrorKind.RETRYABLE
@@ -51,13 +56,14 @@ def retry_after_seconds(exc: Exception) -> float | None:
 class RetryPolicy:
     max_attempts: int = 4
     base_delay: float = 1.0
-    max_delay: float = 30.0
+    max_delay: float = 30.0  # of our own backoff; the server's retry-after is never shortened
+    max_server_delay: float = 120.0  # a longer retry-after means: give up now (or try the fallback model)
     jitter: float = 0.25  # fraction of the delay, so many clients do not retry in lockstep
 
     def delay(self, attempt: int, exc: Exception, rng: Callable[[], float] = random.random) -> float:
         server = retry_after_seconds(exc)
         if server is not None:
-            return min(server, self.max_delay)
+            return server  # an earlier retry would only fail again
         backoff = min(self.base_delay * 2 ** (attempt - 1), self.max_delay)
         return backoff * (1 + self.jitter * rng())
 
@@ -77,12 +83,13 @@ def call_with_retry[T](
         try:
             return fn()
         except Exception as exc:
-            if classify(exc) is ErrorKind.FATAL or attempt == policy.max_attempts:
+            wait = policy.delay(attempt, exc, rng)
+            too_long = (retry_after_seconds(exc) or 0) > policy.max_server_delay
+            if classify(exc) is ErrorKind.FATAL or attempt == policy.max_attempts or too_long:
                 log.warning(
                     "giving up after %d attempt(s): %s (request_id=%s)", attempt, exc, getattr(exc, "request_id", None)
                 )
                 raise
-            wait = policy.delay(attempt, exc, rng)
             log.info("attempt %d failed (%s), retrying in %.1fs", attempt, type(exc).__name__, wait)
             if notify:
                 notify(f"{type(exc).__name__}, retry {attempt}/{policy.max_attempts - 1} in {wait:.1f}s")

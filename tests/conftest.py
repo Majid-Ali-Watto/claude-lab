@@ -8,7 +8,16 @@ def clean_env(monkeypatch, tmp_path):
     """Tests never see the developer's real keys or .env."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LAB_ENV_FILE", str(tmp_path / ".env"))
-    lab = ("LAB_FEATURE", "LAB_MODEL", "LAB_MODE", "LAB_MAX_COST_USD", "LAB_AUDIT_LOG")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    lab = (
+        "LAB_FEATURE",
+        "LAB_MODEL",
+        "LAB_MODE",
+        "LAB_MAX_COST_USD",
+        "LAB_AUDIT_LOG",
+        "LAB_MCP_TOKEN",
+        "LAB_PROXY_TOKEN",
+    )
     for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWAITDECISION_TOKEN", *lab):
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()

@@ -1,0 +1,41 @@
+{
+  "stop_reason": "end_turn",
+  "messages": [
+    {
+      "role": "user",
+      "content": "How many open orders does customer C-7 have?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "t1",
+          "name": "get_orders",
+          "input": {
+            "customer": "C-7"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "t1",
+          "content": "{\"open_orders\": 3}"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Customer C-7 has 3 open orders."
+        }
+      ]
+    }
+  ]
+}

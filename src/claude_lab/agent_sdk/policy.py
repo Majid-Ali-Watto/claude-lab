@@ -7,10 +7,14 @@ limits are the tools left out of allowed_tools and, for untrusted work, an OS sa
 import re
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import Any
 
 _DANGEROUS_BASH = [
-    (r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/|~|\$HOME)/?\*?(\s|$)", "recursive delete of a root or home folder"),
-    (r"\bgit\s+push\b.*(--force\b|\s-f\b)", "force push"),
+    (
+        r"\brm\s+((-[a-zA-Z]*[rRf][a-zA-Z]*|--[a-z-]+)\s+)+[\"']?(/[\w.-]*|~|\$HOME|\$\{HOME\})/?\*?(?=[\s;&|\"')]|$)",
+        "recursive delete of a root or home folder",
+    ),
+    (r"\bgit\s+(-[cC]\s+\S+\s+)*push\b[^;&|]*(--force\b|\s-[a-zA-Z]*f[a-zA-Z]*\b|\s\+\S)", "force push"),
     (r"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b", "piping a download into a shell"),
     (r"\bchmod\s+-R\s+777\b", "world-writable permissions"),
     (r"\b(mkfs|dd\s+if=)", "disk-level write"),
@@ -31,8 +35,10 @@ def dangerous_bash_reason(command: str) -> str | None:
     for pattern, reason in _DANGEROUS_BASH:
         if re.search(pattern, command):
             return reason
-    if any(_SECRET_PATHS.search(token) for token in re.split(r"[\s\"'`;|&<>()=]+", command)):
-        return "touches a secrets file"
+    for token in re.split(r"[\s\"'`;|&<>()=]+", command):
+        hidden_glob = re.search(r"(^|/)\.[^/]*[*?\[][^/]*$", token)  # .env*: a plain * never matches a dotfile
+        if _SECRET_PATHS.search(token) or (hidden_glob and glob_hits_secrets(token)):
+            return "touches a secrets file"
     return None
 
 
@@ -56,3 +62,14 @@ def is_within(path: str | Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def blocked_reason(tool: str, args: dict[str, Any]) -> str | None:
+    """The rule behind guard_tools (Agent SDK) and .claude/hooks/guard.py (Claude Code)."""
+    if tool == "Bash" and (reason := dangerous_bash_reason(args.get("command", ""))):
+        return f"Blocked: {reason}."
+    if any(is_secret_path(args.get(key) or "") for key in ("file_path", "notebook_path", "path")):
+        return "Blocked: secrets file."
+    if tool == "Grep" and glob_hits_secrets(args.get("glob") or ""):
+        return "Blocked: this glob includes secrets files. Use a narrower one, such as *.py."
+    return None

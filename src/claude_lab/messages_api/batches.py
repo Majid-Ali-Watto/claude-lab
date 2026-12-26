@@ -4,11 +4,13 @@ Use it for work nobody waits on (evals, bulk classification). Results arrive in 
 so each request carries a unique custom_id.
 """
 
+import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from claude_lab.common.models import BATCH_DISCOUNT, estimate_cost
 from claude_lab.common.usage import CallUsage, UsageLedger
 from claude_lab.errors import BatchTimeoutError, InputError
 from claude_lab.messages_api.basic import text_of
@@ -32,6 +34,17 @@ class BatchReport:
     @property
     def ok(self) -> bool:
         return not self.failed
+
+
+def worst_case_usd(items: list[BatchItem]) -> float:
+    """The most a batch can cost: a sent batch can't be stopped at a spending cap, so check before sending.
+
+    Counts one token per input byte and every reply at max_tokens. KeyError for a model without a known price.
+    """
+    return BATCH_DISCOUNT * sum(
+        estimate_cost(i.params["model"], len(json.dumps(i.params["messages"]).encode()), i.params["max_tokens"])
+        for i in items
+    )
 
 
 def submit(client: Client, items: list[BatchItem]) -> str:

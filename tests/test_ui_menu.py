@@ -1,5 +1,4 @@
 import io
-import os
 
 import pytest
 from prompt_toolkit.application import create_app_session
@@ -7,58 +6,41 @@ from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-from rich.console import Console
 
-from claude_lab import ui
+from claude_lab import lab, ui
 from claude_lab.agent_sdk.runner import AgentEvent
 from claude_lab.approvals import Answer, Mode
 from claude_lab.chat import SDK_COMMANDS
-from claude_lab.config import get_settings
-from claude_lab.menu import ENTRIES, run_menu
+from claude_lab.common.models import OLDER
 from claude_lab.progress import Progress
 
 
-def answers(*lines):
-    it = iter(lines)
-
-    def read(prompt):
-        try:
-            return next(it)
-        except StopIteration:
-            raise EOFError from None
-
-    return read
-
-
-def quiet_console():
-    return Console(file=io.StringIO())
-
-
-def test_menu_runs_the_chosen_command_sets_the_feature_and_comes_back(monkeypatch):
-    monkeypatch.delenv("LAB_FEATURE", raising=False)
-    ran = []
-    first_sdk_ask = next(i for i, e in enumerate(ENTRIES, 1) if e.argv == ("sdk", "ask"))
-    info = next(i for i, e in enumerate(ENTRIES, 1) if e.argv == ("info",))
-
-    def run(argv):
-        ran.append((argv, os.environ.get("LAB_FEATURE")))
-        return 0
-
-    read = answers("x", "99", str(first_sdk_ask), "", str(first_sdk_ask), "what is x?", str(info), "q")
-    assert run_menu(run, read=read, console=quiet_console()) == 0
-    assert ran == [(["sdk", "ask", "what is x?"], "sdk"), (["info"], "sdk")]  # empty message = no run
-    get_settings.cache_clear()
-
-
-def test_menu_leaves_on_ctrl_d():
-    assert run_menu(lambda argv: 0, read=answers(), console=quiet_console()) == 0
-
-
-def test_every_menu_entry_is_a_real_command():
+def test_every_slash_command_is_a_real_command():
     from claude_lab.cli import build_parser
 
-    for e in ENTRIES:
-        build_parser().parse_args([*e.argv, *(["text"] if e.asks else [])])
+    for name, command in lab.COMMANDS.items():
+        args = build_parser().parse_args(lab.command_line(name, "-x y" if command.takes else "", ui.ChatStatus("m")))
+        assert not command.takes or args.text == "-x y"
+
+
+def test_slash_command_keeps_the_chats_model_and_mode_and_sets_the_feature(monkeypatch, capsys):
+    ran = []
+    monkeypatch.setattr(lab.subprocess, "run", lambda argv, env, check: ran.append((argv[4:], env.get("LAB_FEATURE"))))
+    status = ui.ChatStatus("claude-haiku-5-5", permission_mode="plan")
+    lab.run_command("/web", "", status)
+    lab.run_command("/web", "q", status)
+    assert "usage: /web QUESTION" in capsys.readouterr().out
+    expected = ["messages", "web", "--model", "claude-haiku-5-5", "--mode", "read-only", "--", "q"]
+    assert ran == [(expected, "messages_api")]
+
+
+@pytest.mark.parametrize(("typed", "sent"), [("/mod\r", "/model"), ("/mode\r", "/mode"), ("abc\x03/help\r", "/help")])
+def test_enter_completes_a_command_and_ctrl_c_clears(monkeypatch, tmp_path, typed, sent):
+    monkeypatch.setattr(ui, "is_tty", lambda: True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+        keys.send_text(typed)
+        assert ui.make_reader(ui.ChatStatus("m"), SDK_COMMANDS)("> ") == sent
 
 
 def test_output_is_plain_when_piped(capsys):
@@ -82,7 +64,8 @@ def test_status_line_shows_model_mode_turns_and_cost():
     ("typed", "offered"),
     [
         ("/mo", ["/model", "/mode"]),
-        ("/model ", ["haiku", "sonnet", "opus", "fable"]),
+        ("/model ", ["haiku", "sonnet", "opus", "fable", *(m.short_name for m in OLDER)]),
+        ("/model opus-5-", ["opus-5-5"]),
         ("/mode re", ["read-only"]),
         ("a model", []),
     ],

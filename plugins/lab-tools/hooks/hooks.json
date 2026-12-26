@@ -1,0 +1,11 @@
+{
+  "description": "Refuse hand edits of lock files",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/lock_files.py\"", "timeout": 10 }]
+      }
+    ]
+  }
+}

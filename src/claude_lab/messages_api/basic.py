@@ -87,7 +87,7 @@ class Assistant:
             reply = self._call()
             text = reply.text
             for _ in range(auto_continue):
-                if not reply.truncated:
+                if reply.stop_reason != "max_tokens":  # a full context window has no room to continue in
                     break
                 self.on_event(LoopEvent("note", "reply cut off at max_tokens, asking it to continue"))
                 self.history.append({"role": "user", "content": "Continue exactly where you stopped."})

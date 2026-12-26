@@ -1,8 +1,10 @@
 import io
+import re
+from pathlib import Path
 
 import anthropic
 import pytest
-from claude_agent_sdk import SystemMessage, TextBlock, ToolResultBlock, ToolUseBlock, UserMessage
+from claude_agent_sdk import StreamEvent, SystemMessage, TextBlock, ToolResultBlock, ToolUseBlock, UserMessage
 from pydantic import BaseModel
 
 from claude_lab.agent_sdk.options import AgentConfig
@@ -18,6 +20,9 @@ def test_summarize_input_picks_the_telling_field_and_redacts():
     assert summarize_input({"command": "ls -la", "timeout": 5}) == "ls -la"
     assert "hunter2hunter2" not in summarize_input({"command": "echo password=hunter2hunter2"})
     assert len(summarize_input({"command": "x" * 500})) == 100
+    edit = {"file_path": f"{Path.cwd()}/src/a.py", "old_string": "x", "new_string": "y\nz"}
+    assert summarize_input(edit) == "src/a.py, -1 +2 lines"
+    assert summarize_input({"taskId": "1", "status": "done"}) == "taskId=1, status=done"
 
 
 async def test_stream_emits_start_tool_calls_results_and_subagent_flag(sdk_settings):
@@ -94,6 +99,31 @@ def test_last_main_text_is_the_answer_and_is_not_repeated_as_progress():
         AgentEvent("result", result=AgentResult()),
     )
     assert "Let me search" in text and "final answer" not in text and "thinking" not in text
+
+
+async def test_text_is_shown_while_it_is_written_and_kept_when_the_turn_is_stopped(sdk_settings):
+    def piece(text, parent=None):
+        event = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}
+        return StreamEvent("u", "s-1", event, parent_tool_use_id=parent)
+
+    fake = FakeQuery(piece("Hello "), piece("from a subagent", "p1"), piece("**world**"), result_message("x"))
+    events = [e async for e in stream_agent("hi", AgentConfig(), settings=sdk_settings, query_fn=fake)]
+    out = io.StringIO()
+    p = Progress(out, color=True)
+    with p.working():
+        for e in events[:-1]:
+            p.agent_event(e)
+        p.console.print(p._view())
+        assert "Hello world" in re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue()) and "writing… 0s" in out.getvalue()
+    stopped = AgentEvent("result", result=AgentResult(num_turns=1, terminal_reason="aborted_streaming"))
+    text = render("agent_event", *events[:-1], stopped)
+    assert "● Hello **world**" in text and "interrupted" in text and "subagent" not in text
+
+
+async def test_tool_output_is_cut_to_its_first_line(sdk_settings):
+    fake = FakeQuery(UserMessage([ToolResultBlock("1", "\none\ntwo\nthree\n", False)]), result_message("x"))
+    events = [e async for e in stream_agent("hi", AgentConfig(), settings=sdk_settings, query_fn=fake)]
+    assert events[0].detail == "one (+2 lines)"
 
 
 def test_session_start_is_shown_once_per_progress_object():

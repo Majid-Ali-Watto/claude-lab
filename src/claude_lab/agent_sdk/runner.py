@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import (
@@ -13,6 +14,7 @@ from claude_agent_sdk import (
     CLINotFoundError,
     ProcessError,
     ResultMessage,
+    StreamEvent,
     SystemMessage,
     TextBlock,
     ThinkingBlock,
@@ -23,9 +25,11 @@ from claude_agent_sdk import (
 )
 
 from claude_lab.agent_sdk.options import AgentConfig, build_options
-from claude_lab.common.safety import redact
+from claude_lab.common.safety import redact, truncate_middle
 from claude_lab.config import Settings
 from claude_lab.errors import AgentRunError
+
+MAX_OUTPUT_CHARS = 20_000
 
 
 @dataclass
@@ -39,9 +43,14 @@ class AgentResult:
     structured_output: Any = None
     is_error: bool = False
     subtype: str = ""
+    terminal_reason: str = ""
     errors: list[str] = field(default_factory=list)
     permission_denials: list[Any] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
+
+    @property
+    def interrupted(self) -> bool:
+        return self.terminal_reason.startswith("aborted")
 
     @property
     def failed(self) -> bool:
@@ -56,29 +65,42 @@ class AgentResult:
 
 @dataclass(frozen=True)
 class AgentEvent:
-    kind: str  # start, text, thinking, tool_use, tool_result or result
+    kind: str  # start, mode, note, delta (a piece of the next text), text, thinking, tool_use, tool_result or result
     text: str = ""
     tool: str | None = None
     detail: str = ""  # tool input (tool_use) or first line of the output (tool_result)
     is_error: bool = False
+    mode: str = ""  # permission mode (start, mode)
     subagent: bool = False  # the event came from a subagent, not the main agent
     result: AgentResult | None = None
+    tool_id: str = ""  # the same in a tool_use and its tool_result
+    args: dict[str, Any] = field(default_factory=dict)  # the whole tool input (tool_use), secrets included
+    output: str = ""  # the output (tool_result), cut and with secrets removed
 
 
-_INPUT_KEYS = ("command", "file_path", "pattern", "path", "url", "description", "prompt", "query", "text")
+_INPUT_KEYS = ("command", "file_path", "pattern", "path", "url", "subject", "description", "prompt", "query", "text")
 
 
 def summarize_input(tool_input: dict[str, Any], limit: int = 100) -> str:
     """One short line describing a tool call, with secrets removed."""
     key = next((k for k in _INPUT_KEYS if k in tool_input), None)
-    text = str(tool_input[key]) if key else str(tool_input)
-    return redact(" ".join(text.split()))[:limit]
+    text = str(tool_input[key]) if key else ", ".join(f"{k}={v}" for k, v in tool_input.items())
+    short = redact(" ".join(text.removeprefix(f"{Path.cwd()}/").split()))[:limit]
+    if "new_string" in tool_input:
+        removed, added = (len(str(tool_input.get(k, "")).splitlines()) for k in ("old_string", "new_string"))
+        short += f", -{removed} +{added} lines"
+    return short
 
 
-def _first_line(content: Any, limit: int = 100) -> str:
+def _output(content: Any) -> str:
     if isinstance(content, list):
-        content = " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
-    return redact(" ".join(str(content or "").split()))[:limit]
+        content = "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+    return redact(str(content or ""))
+
+
+def _first_line(output: str, limit: int = 100) -> str:
+    rows = [" ".join(row.split()) for row in output.splitlines() if row.strip()]
+    return rows[0][:limit] + (f" (+{len(rows) - 1} lines)" if len(rows) > 1 else "") if rows else ""
 
 
 def _as_stream(prompt: str):
@@ -93,6 +115,19 @@ def _as_stream(prompt: str):
         }
 
     return gen()
+
+
+def _system_event(subtype: str, data: dict[str, Any]) -> list[AgentEvent]:
+    match subtype:
+        case "status" if data.get("permissionMode"):
+            return [AgentEvent("mode", mode=data["permissionMode"])]
+        case "compact_boundary":
+            return [AgentEvent("note", "conversation compacted")]
+        case "task_notification":
+            return [AgentEvent("note", f"background task {data.get('status')}: {data.get('summary', '')}")]
+        case "api_retry":
+            return [AgentEvent("note", f"retrying ({data.get('error')}, attempt {data.get('attempt')})")]
+    return []
 
 
 class MessageTranslator:
@@ -116,8 +151,19 @@ class MessageTranslator:
             data = message.data
             self.result.session_id = data.get("session_id")
             events.append(
-                AgentEvent("start", text=str(data.get("model", "")), detail=f"{len(data.get('tools', []))} tools")
+                AgentEvent(
+                    "start",
+                    text=str(data.get("model", "")),
+                    detail=f"{len(data.get('tools', []))} tools",
+                    mode=str(data.get("permissionMode", "")),
+                )
             )
+        elif isinstance(message, SystemMessage):
+            events += _system_event(message.subtype, message.data)
+        elif isinstance(message, StreamEvent):
+            delta = message.event.get("delta") or {}
+            if delta.get("type") == "text_delta" and message.parent_tool_use_id is None:
+                events.append(AgentEvent("delta", delta["text"]))
         elif isinstance(message, AssistantMessage):
             sub = message.parent_tool_use_id is not None
             for block in message.content:
@@ -129,17 +175,27 @@ class MessageTranslator:
                 elif isinstance(block, ToolUseBlock):
                     self.result.tools_used.append(block.name)
                     events.append(
-                        AgentEvent("tool_use", tool=block.name, detail=summarize_input(block.input), subagent=sub)
+                        AgentEvent(
+                            "tool_use",
+                            tool=block.name,
+                            detail=summarize_input(block.input),
+                            subagent=sub,
+                            tool_id=block.id,
+                            args=block.input,
+                        )
                     )
         elif isinstance(message, UserMessage) and isinstance(message.content, list):
             for block in message.content:
                 if isinstance(block, ToolResultBlock):
+                    output = _output(block.content)
                     events.append(
                         AgentEvent(
                             "tool_result",
-                            detail=_first_line(block.content),
+                            detail=_first_line(output),
                             is_error=bool(block.is_error),
                             subagent=message.parent_tool_use_id is not None,
+                            tool_id=block.tool_use_id,
+                            output=truncate_middle(output, MAX_OUTPUT_CHARS),
                         )
                     )
         elif isinstance(message, ResultMessage):
@@ -154,6 +210,7 @@ class MessageTranslator:
             r.structured_output = message.structured_output
             r.is_error = message.is_error
             r.subtype = message.subtype
+            r.terminal_reason = message.terminal_reason or ""
             r.errors = message.errors or []
             r.permission_denials = message.permission_denials or []
         return events

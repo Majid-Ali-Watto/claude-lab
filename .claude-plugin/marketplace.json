@@ -1,0 +1,12 @@
+{
+  "name": "claude-lab",
+  "description": "Example marketplace of the claude-lab project",
+  "owner": { "name": "Majid Ali" },
+  "plugins": [
+    {
+      "name": "lab-tools",
+      "source": "./plugins/lab-tools",
+      "description": "Choose the right way to extend Claude, and keep lock files out of hand edits"
+    }
+  ]
+}

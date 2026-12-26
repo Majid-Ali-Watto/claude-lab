@@ -8,6 +8,7 @@ A constrained reply is still checked, because a schema fixes the shape, not the 
 """
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -24,6 +25,8 @@ from claude_lab.messages_api.basic import as_param, text_of
 from claude_lab.messages_api.client import Client, send
 from claude_lab.messages_api.events import Emit, LoopEvent, no_emit, retry_notifier
 from claude_lab.messages_api.resilience import DEFAULT_RETRY, RetryPolicy, call_with_retry
+
+UNUSABLE_STOPS = ("max_tokens", "model_context_window_exceeded", "refusal", "schema_enforcement_failed")
 
 
 @dataclass
@@ -53,7 +56,7 @@ def _extract[M: BaseModel](
             partial(send, client, {**request, "messages": messages}, ledger), retry, notify=retry_notifier(emit)
         )
         ledger.add(CallUsage.from_message(request["model"], message))
-        if message.stop_reason in ("max_tokens", "refusal", "schema_enforcement_failed"):
+        if message.stop_reason in UNUSABLE_STOPS:
             raise ValidationFailedError(f"Model stopped with {message.stop_reason}; no usable output.")
         try:
             raw = read(message)
@@ -144,8 +147,20 @@ def extract_with_tool[M: BaseModel](
 
 
 def parse_json_text(text: str) -> Any:
-    """Parse JSON that may be wrapped in a code fence, for models used without a schema."""
-    text = text.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1].rsplit("```", 1)[0]
-    return json.loads(text)
+    """Parse JSON from a reply made without a schema: bare, in a code fence, or with prose around it.
+
+    Takes the longest JSON object or array in the text. Validate the result: it can be the wrong one.
+    """
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        found = []
+        for start in (m.start() for m in re.finditer(r"[{\[]", text)):
+            try:
+                value, end = json.JSONDecoder().raw_decode(text, start)
+            except json.JSONDecodeError:
+                continue
+            found.append((end - start, value))
+        if not found:
+            raise
+        return max(found, key=lambda f: f[0])[1]

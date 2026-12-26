@@ -25,6 +25,40 @@ def test_document_questions_hit_the_cache_after_the_first():
     assert ledger.cache_hit_ratio > 0.5
 
 
+def test_each_layer_is_reused_at_its_own_pace():
+    mock = MockAnthropic()
+
+    def ask(document, *messages):
+        request = caching.layered_request(
+            model="claude-sonnet-5-6", instructions="rules " * 500, document=document, messages=list(messages)
+        )
+        return CallUsage.from_message("claude-sonnet-5-6", mock.messages.create(**request))
+
+    first = ask("customer a " * 500, USER)
+    assert first.cache_read_tokens == 0 and first.cache_write_tokens > 0
+    other_customer = ask("customer b " * 500, USER)  # reads the shared layer, writes only its own document
+    assert 0 < other_customer.cache_read_tokens < other_customer.cache_write_tokens
+    follow_up = ask("customer a " * 500, USER, {"role": "assistant", "content": "a"}, USER)
+    assert follow_up.cache_read_tokens >= first.cache_write_tokens > follow_up.cache_write_tokens
+
+
+def test_a_long_cache_layer_cannot_follow_a_short_one():
+    layers = {"model": "m", "instructions": "i", "document": "d", "messages": [USER]}
+    assert caching.layered_request(**layers, shared_ttl="1h")["system"][0]["cache_control"]["ttl"] == "1h"
+    with pytest.raises(ValueError, match="1-hour"):
+        caching.layered_request(**layers, document_ttl="1h")
+
+
+def test_one_hour_cache_writes_cost_more():
+    def first_call(ttl):
+        replies, _ = caching.ask_about_document(MockAnthropic(), "word " * 2000, ["a?"], ttl=ttl)
+        return replies[0].usage
+
+    assert first_call("1h").cache_write_1h_tokens == first_call("1h").cache_write_tokens > 0
+    assert first_call(None).cache_write_1h_tokens == 0
+    assert first_call("1h").cost_usd > first_call(None).cost_usd
+
+
 def test_changed_prefix_misses_the_cache():
     mock = MockAnthropic()
     caching.ask_about_document(mock, "doc one " * 500, ["q"])

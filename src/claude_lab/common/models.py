@@ -33,12 +33,22 @@ class ModelInfo:
         """The short name people type: haiku, sonnet, opus, fable."""
         return self.id.split("-")[1]
 
-    # A 5-minute cache write costs 1.25x input.
+    @property
+    def short_name(self) -> str:
+        """Names one version, such as opus-5-5."""
+        return self.id.removeprefix("claude-")
+
+    # A 5-minute cache write costs 1.25x input, a 1-hour one 2x.
     @property
     def cache_write_per_mtok(self) -> float:
         return self.input_per_mtok * 1.25
 
+    @property
+    def cache_write_1h_per_mtok(self) -> float:
+        return self.input_per_mtok * 2
 
+
+# The current model of each tier.
 CATALOG: dict[Tier, ModelInfo] = {
     Tier.FAST: ModelInfo(
         "claude-haiku-5-5", Tier.FAST, 0.10, 0.50, 0.01, refusal_fallback=False, long_prompt_multiplier=5.0
@@ -47,8 +57,17 @@ CATALOG: dict[Tier, ModelInfo] = {
     Tier.CAPABLE: ModelInfo("claude-opus-5-6", Tier.CAPABLE, 4.0, 20.0, 0.20),
     Tier.FRONTIER: ModelInfo("claude-fable-5-2", Tier.FRONTIER, 8.0, 40.0, 0.20),
 }
-# Not offered for choosing, but a refused request can be answered (and billed) by it.
-FALLBACK_TARGET = ModelInfo("claude-opus-4-8", Tier.CAPABLE, 5.0, 25.0, 0.50, refusal_fallback=False)
+# Still served, but only used when named or picked. A refused request can also be answered (and billed) by some of them.
+OLDER = (
+    ModelInfo("claude-sonnet-5-5", Tier.BALANCED, 2.0, 10.0, 0.10),
+    ModelInfo("claude-sonnet-5", Tier.BALANCED, 2.0, 10.0, 0.20, refusal_fallback=False),
+    ModelInfo("claude-opus-5-5", Tier.CAPABLE, 4.0, 20.0, 0.20),
+    ModelInfo("claude-opus-5", Tier.CAPABLE, 5.0, 25.0, 0.50),
+    ModelInfo("claude-opus-4-8", Tier.CAPABLE, 5.0, 25.0, 0.50, refusal_fallback=False),
+    ModelInfo("claude-fable-5-1", Tier.FRONTIER, 10.0, 50.0, 0.25),
+    ModelInfo("claude-fable-5", Tier.FRONTIER, 10.0, 50.0, 1.0),
+)
+MODELS = (*CATALOG.values(), *OLDER)
 LONG_PROMPT_TOKENS = 100_000
 WEB_SEARCH_USD = 0.01  # per search, on top of the tokens
 BATCH_DISCOUNT = 0.5
@@ -89,20 +108,24 @@ def select_model(task: TaskProfile) -> ModelInfo:
 
 
 def get_model(model_id: str) -> ModelInfo:
-    for info in (*CATALOG.values(), FALLBACK_TARGET):
+    for info in MODELS:
         if info.id == model_id:
             return info
-    raise KeyError(f"Unknown model {model_id!r}. Known: {[m.id for m in CATALOG.values()]}")
+    raise KeyError(f"Unknown model {model_id!r}. Known: {[m.id for m in MODELS]}")
 
 
 def resolve_model(name: str) -> str:
-    """A family name ("opus") becomes its catalog id. Any other Claude id passes, so new models work."""
+    """A family ("opus") becomes its current model, "opus-5-5" that version. Other Claude ids pass, so new ones work."""
+    wanted = name.lower().replace(".", "-")
     for info in CATALOG.values():
-        if name.lower() == info.family:
+        if wanted == info.family:
+            return info.id
+    for info in MODELS:
+        if wanted == info.short_name:
             return info.id
     if "claude" not in name:
         families = ", ".join(m.family for m in CATALOG.values())
-        raise LabError(f"unknown model {name!r}. Use {families}, or a full claude-... id")
+        raise LabError(f"unknown model {name!r}. Use {families}, a version such as opus-5-5, or a full claude-... id")
     return name
 
 
@@ -112,8 +135,12 @@ def estimate_cost(
     output_tokens: int,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
 ) -> float:
-    """Cost of one call in dollars. input_tokens excludes cached tokens, as the API reports them."""
+    """Cost of one call in dollars. input_tokens excludes cached tokens, as the API reports them.
+
+    cache_write_1h_tokens is the part of cache_write_tokens that was written with ttl="1h".
+    """
     m = get_model(model_id)
     long_prompt = input_tokens + cache_read_tokens + cache_write_tokens > LONG_PROMPT_TOKENS
     return (
@@ -122,7 +149,8 @@ def estimate_cost(
             input_tokens * m.input_per_mtok
             + output_tokens * m.output_per_mtok
             + cache_read_tokens * m.cache_read_per_mtok
-            + cache_write_tokens * m.cache_write_per_mtok
+            + (cache_write_tokens - cache_write_1h_tokens) * m.cache_write_per_mtok
+            + cache_write_1h_tokens * m.cache_write_1h_per_mtok
         )
         / 1_000_000
     )

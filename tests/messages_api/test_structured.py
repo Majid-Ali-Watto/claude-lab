@@ -75,3 +75,10 @@ def test_tool_extraction_and_error_feedback():
 
 def test_parse_json_text_accepts_code_fences():
     assert parse_json_text('```json\n{"a": 1}\n```') == {"a": 1}
+    assert parse_json_text('```{"a": 1}```') == {"a": 1}
+
+
+def test_parse_json_text_ignores_prose_around_the_json():
+    assert parse_json_text('Based on [1], here it is:\n```json\n[{"a": 1}]\n```\nDone.') == [{"a": 1}]
+    with pytest.raises(ValueError):
+        parse_json_text("There is no JSON in {this} reply.")

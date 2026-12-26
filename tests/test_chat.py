@@ -1,12 +1,16 @@
+import asyncio
+import io
+import time
 from typing import ClassVar
 
 import pytest
-from claude_agent_sdk import TextBlock, ToolUseBlock
+from claude_agent_sdk import SDKSessionInfo, SessionMessage, TextBlock, ToolUseBlock
+from claude_agent_sdk.types import ConversationResetMessage
 
 from claude_lab.agent_sdk import sessions
 from claude_lab.agent_sdk.options import AgentConfig
 from claude_lab.agent_sdk.runner import AgentEvent, AgentResult
-from claude_lab.approvals import Answer, Approvals, Mode
+from claude_lab.approvals import Answer, Approvals
 from claude_lab.chat import messages_chat, sdk_chat
 from claude_lab.cli import main
 from claude_lab.errors import AgentRunError
@@ -31,13 +35,34 @@ def inputs(*lines):
 
 
 class FakeConversation:
+    commands: ClassVar[dict] = {"/compact": "make it shorter", "/server:tool (MCP)": ""}
+    permission_mode = "default"
+    session_id = "s-1"
+
     def __init__(self):
-        self.prompts, self.models = [], []
+        self.prompts, self.models, self.modes, self.own_events = [], [], [], []
+
+    async def between_turns(self, until):
+        while self.own_events:
+            yield self.own_events.pop(0)
+        await until
+
+    async def switch_mode(self, mode):
+        if mode == "auto":
+            raise AgentRunError("auto is not available")
+        self.modes.append(mode)
+        return mode
+
+    async def switch_session(self, session_id):
+        self.session_id = session_id
 
     async def stream(self, prompt):
         self.prompts.append(prompt)
         yield AgentEvent("tool_use", tool="Grep", detail="x")
-        yield AgentEvent("result", result=AgentResult(text=f"answer {len(self.prompts)}", cost_usd=0.01))
+        yield AgentEvent("result", result=AgentResult(text=f"answer {len(self.prompts)}", cost_usd=0.01, num_turns=1))
+
+    async def context(self):
+        return self.models[-1] if self.models else "claude-sonnet-5-6[1m]", 12.4
 
     async def switch_model(self, model):
         self.models.append(model)
@@ -77,14 +102,27 @@ async def test_sdk_chat_reports_a_turn_stopped_by_a_limit_and_a_rejected_model()
     assert any(o.startswith("error: unknown model 'nope'") for o in out)
 
 
+async def test_model_list_starts_on_the_model_in_use_before_the_first_message():
+    seen = []
+    await sdk_chat(
+        FakeConversation(),
+        Progress(enabled=False),
+        read=inputs("/model"),
+        out=[].append,
+        pick=lambda *a: seen.append(a[2]),
+    )
+    assert seen == ["claude-sonnet-5-6"]
+
+
 async def test_sdk_chat_picks_model_and_mode_from_a_list_and_takes_short_names():
     chat, out, status = FakeConversation(), [], ChatStatus("claude-haiku-5-5")
-    picks = iter(["claude-sonnet-5-5", None, Mode.EDIT])
-    read = inputs("/model", "/model", "/mode", "/model opus", "/mode nope", "/modle opus", "/etc/hosts is what?")
+    picks = iter(["claude-sonnet-5-5", None, "acceptEdits"])
+    read = inputs("/model", "/model", "/mode", "/model opus", "/mode auto", "/modle opus", "/etc/hosts is what?")
     await sdk_chat(chat, Progress(enabled=False), status=status, read=read, out=out.append, pick=lambda *a: next(picks))
     assert chat.models == ["claude-sonnet-5-5", "claude-opus-5-6"] and status.model == "claude-opus-5-6"
     assert "model: claude-sonnet-5-5 (not changed)" in out  # the second pick was cancelled
-    assert status.approvals.mode is Mode.EDIT and any("unknown mode 'nope'" in o for o in out)
+    assert chat.modes == ["acceptEdits"] and status.permission_mode == "acceptEdits"  # auto was refused
+    assert "error: auto is not available" in out
     assert chat.prompts == ["/etc/hosts is what?"]  # a typo is not sent to the model, a path is
 
 
@@ -143,13 +181,107 @@ def test_messages_chat_survives_a_failed_turn_and_drops_it_from_the_context():
     assert len(mock.calls[1]["messages"]) == 1  # the failed turn is not in the history
 
 
+async def test_sdk_chat_passes_the_commands_of_claude_code_on():
+    chat, out = FakeConversation(), []
+    await sdk_chat(
+        chat, Progress(enabled=False), read=inputs("/compact now", "/server:tool x", "/nope"), out=out.append
+    )
+    assert chat.prompts == ["/compact now", "/server:tool x"] and any("unknown command /nope" in o for o in out)
+
+
+async def test_shell_output_goes_with_the_next_message_but_not_before_a_command():
+    chat, out = FakeConversation(), []
+    read = inputs("!echo hi; echo bad >&2", "/compact", "what was that?", "next")
+    await sdk_chat(chat, Progress(enabled=False), read=read, out=out.append)
+    assert "hi\nbad" in out and chat.prompts[0] == "/compact" and chat.prompts[2] == "next"
+    assert "<bash-stdout>hi\n</bash-stdout><bash-stderr>bad\n</bash-stderr>" in chat.prompts[1]
+
+
+async def test_shift_tab_changes_the_mode_before_the_next_message():
+    chat, status = FakeConversation(), ChatStatus("m")
+
+    def read(prompt):
+        if chat.prompts:
+            raise EOFError
+        status.next_mode()
+        status.next_mode()
+        return "go"
+
+    await sdk_chat(chat, Progress(enabled=False), status=status, read=read, out=lambda s: None)
+    assert chat.modes == ["plan"] and "plan mode" in status.line()
+
+
+async def test_claude_can_speak_between_two_messages():
+    chat, out, status = FakeConversation(), [], ChatStatus("m")
+    chat.own_events = [
+        AgentEvent("note", "background task completed"),
+        AgentEvent("result", result=AgentResult(text="tests are green", num_turns=1, cost_usd=0.02)),
+    ]
+    await sdk_chat(chat, Progress(enabled=False), status=status, read=inputs(), out=out.append)
+    assert "tests are green" in out and (status.turns, status.cost) == (1, 0.02)
+
+
+async def test_an_interrupted_turn_is_neither_an_answer_nor_an_error():
+    class Stopped(FakeConversation):
+        async def stream(self, prompt):
+            result = AgentResult(text="half", is_error=True, terminal_reason="aborted_streaming", num_turns=1)
+            yield AgentEvent("result", result=result)
+
+    out = []
+    await sdk_chat(Stopped(), Progress(enabled=False), read=inputs("x"), out=out.append)
+    assert not any("half" in o or o.startswith("error") for o in out)
+
+
+async def test_the_done_line_comes_below_the_answer_and_the_status_bar_shows_the_context():
+    printed, status = io.StringIO(), ChatStatus("m")
+    await sdk_chat(
+        FakeConversation(),
+        Progress(printed, color=False),
+        status=status,
+        read=inputs("x"),
+        out=lambda s: None,
+        answer=lambda text: print(text, file=printed),
+    )
+    lines = printed.getvalue().splitlines()
+    assert lines.index("answer 1") < next(i for i, line in enumerate(lines) if "done" in line)
+    assert "context 12%" in status.line()
+
+
+async def test_resume_shows_when_a_session_was_used_and_where_it_was_left(monkeypatch):
+    def stored(role, content):
+        return SessionMessage(type=role, uuid="u", session_id="old", message={"role": role, "content": content})
+
+    transcript = [
+        stored("user", "first question"),
+        stored("assistant", [{"type": "text", "text": "first answer"}]),
+        stored("user", "<bash-input>ls</bash-input>\n<bash-stdout>a</bash-stdout>\nwhat is a?"),
+        stored("assistant", [{"type": "text", "text": "a file"}, {"type": "tool_use", "name": "Read"}]),
+        stored("user", [{"type": "tool_result", "content": "x"}]),
+    ]
+    session = SDKSessionInfo("old", "my work", int((time.time() - 3 * 3600) * 1000))
+    monkeypatch.setattr(sessions, "list_sessions", lambda **kw: [session])
+    monkeypatch.setattr(
+        sessions, "get_session_messages", lambda session_id, directory: transcript if session_id == "old" else []
+    )
+    out, rows = [], []
+
+    def pick(title, options, current):
+        rows.extend(label for _, label in options)
+        return options[0][0]
+
+    chat = FakeConversation()
+    await sdk_chat(chat, Progress(enabled=False), read=inputs("/resume"), out=out.append, pick=pick)
+    assert rows == ["3h ago   my work"] and chat.session_id == "old"
+    assert out[-2:] == ["\u276f what is a?", "a file"]
+
+
 class FakeClient:
     """Stands in for ClaudeSDKClient: one process, several queries."""
 
     instances: ClassVar[list] = []
 
     def __init__(self, options):
-        self.queries, self.connected = [], False
+        self.queries, self.connected, self.asked = [], False, asyncio.Queue()
         FakeClient.instances.append(self)
 
     async def connect(self):
@@ -158,10 +290,20 @@ class FakeClient:
     async def disconnect(self):
         self.connected = False
 
-    async def query(self, prompt):
-        self.queries.append(prompt)
+    async def get_server_info(self):
+        return {"commands": [{"name": "compact", "description": "d"}], "current_permission_mode": "plan"}
 
-    async def receive_response(self):
+    async def query(self, prompt):
+        async for message in prompt:
+            self.queries.append(message["message"]["content"])
+            self.asked.put_nowait(message["uuid"])
+
+    async def receive_messages(self):
+        while uuid := await self.asked.get():
+            for message in self.reply(uuid):
+                yield message
+
+    def reply(self, uuid):
         yield assistant(TextBlock("hmm"), ToolUseBlock("1", "Read", {"file_path": "a.py"}))
         yield result_message(f"reply to {self.queries[-1]}")
 
@@ -173,6 +315,7 @@ async def test_conversation_reuses_one_client_across_messages(monkeypatch, sdk_s
         second = await chat.ask("two")
         client = FakeClient.instances[-1]
         assert client.connected and client.queries == ["one", "two"]
+        assert chat.permission_mode == "plan" and "/compact" in chat.commands
     assert not client.connected
     assert [e.kind for e in first] == ["text", "tool_use", "result"] and second.text == "reply to two"
     assert chat.session_id == "s-1"
@@ -180,13 +323,55 @@ async def test_conversation_reuses_one_client_across_messages(monkeypatch, sdk_s
 
 async def test_conversation_cost_is_per_turn(monkeypatch, sdk_settings):
     class RunningTotal(FakeClient):
-        async def receive_response(self):
+        def reply(self, uuid):
             yield result_message("ok", cost=0.01 * len(self.queries))  # the CLI reports the session total
 
     monkeypatch.setattr(sessions, "ClaudeSDKClient", RunningTotal)
     async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
         costs = [(await chat.ask(q)).cost_usd for q in ("one", "two", "three")]
     assert costs == pytest.approx([0.01] * 3)
+
+
+async def test_a_turn_claude_started_itself_does_not_end_ours(monkeypatch, sdk_settings):
+    class Busy(FakeClient):
+        def reply(self, uuid):
+            own = result_message("task done", cost=0.01)
+            own.origin, own.user_message_uuids = {"kind": "task-notification"}, ["other"]
+            yield own
+            merged = result_message("the answer", cost=0.03)
+            merged.origin, merged.user_message_uuids = {"kind": "task-notification"}, [uuid]
+            yield merged
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Busy)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        results = [e.result for e in [e async for e in chat.stream("q")] if e.result]
+    assert [(r.text, round(r.cost_usd, 2)) for r in results] == [("task done", 0.01), ("the answer", 0.02)]
+
+
+async def test_a_dead_process_fails_every_turn_and_does_not_hang(monkeypatch, sdk_settings):
+    class Dead(FakeClient):
+        async def receive_messages(self):
+            return
+            yield
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Dead)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        for _ in range(2):
+            assert (await asyncio.wait_for(chat.ask("q"), 5)).failed
+
+
+async def test_messages_between_turns_arrive_and_clear_resets_the_cost(monkeypatch, sdk_settings):
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", FakeClient)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        await chat.ask("one")  # the session total is now 0.01
+        for message in (ConversationResetMessage("n", "u", "s-1"), result_message("by itself", cost=0.005)):
+            chat._inbox.put_nowait(message)
+        typing, seen = asyncio.get_running_loop().create_future(), []
+        async for event in chat.between_turns(typing):
+            seen.append(event)
+            if event.result:
+                typing.set_result("line")
+    assert seen[-1].result.text == "by itself" and seen[-1].result.cost_usd == pytest.approx(0.005)
 
 
 def test_cli_needs_a_message_unless_chatting(capsys):
@@ -211,3 +396,20 @@ def test_long_chat_compacts_itself_and_ctrl_c_stops_only_the_turn(capsys):
     sent = client.calls[-2]["messages"]  # turn 5; the last call compacts again
     assert "the summary" in sent[0]["content"] and sent[-1]["content"] == "5"
     assert "4" not in [m["content"] for m in sent]
+
+
+def test_messages_chat_attaches_the_files_named_with_at(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "my notes.txt").write_text("hello")
+    client = MockAnthropic([text_reply("ok")])
+    read, registry = inputs('read @"my notes.txt" @missing'), ToolRegistry(build_demo_tools())
+    messages_chat(client, registry, Progress(enabled=False), read=read, out=[].append)
+    content = client.calls[0]["messages"][0]["content"]
+    assert [block["type"] for block in content] == ["document", "text"]
+    assert content[0]["source"]["data"] == "hello"
+
+
+async def test_long_shell_output_is_cut_on_screen_but_not_for_the_model():
+    chat, out = FakeConversation(), []
+    await sdk_chat(chat, Progress(enabled=False), read=inputs("!seq 50", "sum?"), out=out.append)
+    assert "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n… +40 lines" in out and "\n50\n" in chat.prompts[0]

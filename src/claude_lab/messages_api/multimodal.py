@@ -15,8 +15,9 @@ from claude_lab.errors import InputError
 from claude_lab.messages_api.client import Client
 from claude_lab.messages_api.resilience import call_with_retry
 
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-MAX_PDF_BYTES = 32 * 1024 * 1024
+# The API's limits (10 MB for an image, 128 MB for a whole request) count base64, which is a third larger.
+MAX_IMAGE_BYTES = 7_500_000
+MAX_PDF_BYTES = 95_000_000
 UPLOAD_LIFETIME_S = 3600  # the shortest the API allows: a crash leaves no file behind for long
 
 _MAGIC = {
@@ -117,7 +118,9 @@ def citations(message: Any) -> list[str]:
         for c in (block.type == "text" and block.citations) or []:
             if quoted := getattr(c, "cited_text", ""):
                 page = getattr(c, "start_page_number", None)
-                where = (getattr(c, "document_title", None) or "document") + (f", page {page}" if page else "")
+                where = (getattr(c, "document_title", None) or getattr(c, "title", None) or "document") + (
+                    f", page {page}" if page else ""
+                )
                 lines.append(f'{where}: "{truncate_middle(" ".join(quoted.split()), 200)}"')
     return list(dict.fromkeys(lines))
 

@@ -95,9 +95,10 @@ def test_sdk_calls_go_through_the_approval_policy(capsys, monkeypatch):
     monkeypatch.setenv("LAB_FEATURE", "sdk")
     get_settings.cache_clear()
     monkeypatch.setattr(runner, "stream_agent", fake)
-    assert main(["sdk", "ask", "hi", "--model", "sonnet", "--mode", "edit"]) == 0
+    assert main(["sdk", "subagents", "hi", "--model", "sonnet", "--mode", "edit"]) == 0
     config = seen[0]
     assert (config.model, config.permission_mode, config.allowed_tools) == ("claude-sonnet-5-6", "default", [])
+    assert config.setting_sources == [] and not config.like_claude_code
     policy = config.can_use_tool.__self__
     assert policy.approvals.mode == "edit" and "Read" in policy.auto_allow
     get_settings.cache_clear()

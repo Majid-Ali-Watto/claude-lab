@@ -6,9 +6,9 @@ import anthropic
 import httpx2 as httpx
 import pytest
 
-from claude_lab.messages_api import batches, multimodal, server_tools
+from claude_lab.messages_api import batches, multimodal, retrieval, server_tools
 from claude_lab.messages_api.context import compact
-from claude_lab.messages_api.streaming import stream_reply
+from claude_lab.messages_api.streaming import read_events, stream_reply
 from claude_lab.messages_api.tools import ToolRegistry, run_tool_loop
 
 MESSAGE = {
@@ -92,3 +92,44 @@ def test_batch_results_and_compaction(api):
     tool = {"name": "t", "description": "d", "input_schema": {"type": "object"}}
     assert compact(client, turn * 3, tools=[tool])[0]["content"].count("hi") == 1
     assert json.loads(requests[-1].content)["tool_choice"] == {"type": "none"}
+
+
+def sse(*events):
+    body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+    return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+
+def test_raw_events_end_at_message_stop_and_carry_the_stop_reason(api):
+    client, _, replies = api
+    start = {"type": "message_start", "message": {**MESSAGE, "content": [], "stop_reason": None}}
+    blocks = [
+        event
+        for i, text in enumerate(("one ", "two"))
+        for event in (
+            {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": text}},
+            {"type": "content_block_stop", "index": i},
+        )
+    ]
+    cut = {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 7}}
+    replies += [sse(start, *blocks, cut, {"type": "message_stop"}), sse(start, *blocks)]
+    request = {"model": "claude-haiku-5-5", "max_tokens": 7, "messages": [{"role": "user", "content": "q"}]}
+
+    shown = []
+    got = read_events(client.messages.create(**request, stream=True), shown.append)
+    assert got.text == "one two" == "".join(shown) and got.finished and got.output_tokens == 7
+    assert got.stop_reason == "max_tokens" and not got.complete  # finished, but cut off
+    broken = read_events(client.messages.create(**request, stream=True))
+    assert broken.text == "one two" and not broken.finished
+
+
+def test_search_results_are_a_valid_request(api):
+    client, requests, replies = api
+    location = {
+        "type": "search_result_location", "cited_text": "30 days", "source": "h.md", "title": "Expenses",
+        "search_result_index": 0, "start_block_index": 0, "end_block_index": 1,
+    }  # fmt: skip
+    replies.append({**MESSAGE, "content": [{"type": "text", "text": "30 days", "citations": [location]}]})
+    got = retrieval.answer(client, {"h.md": "# Expenses\nWithin 30 days."}, "expenses?", mode="retrieve")
+    assert got.cited == ['Expenses: "30 days"']
+    assert json.loads(requests[0].content)["messages"][0]["content"][0]["type"] == "search_result"

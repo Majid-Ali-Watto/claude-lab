@@ -17,7 +17,7 @@ from typing import Any
 
 import anthropic
 import httpx2 as httpx
-from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
+from anthropic.types import CacheCreation, Message, TextBlock, ToolUseBlock, Usage
 
 MOCK_MODEL = "mock"
 _ids = itertools.count(1)
@@ -64,11 +64,12 @@ def tool_calls(*calls: tuple[str, dict], model: str = MOCK_MODEL) -> Message:
 
 
 def api_error(
-    status: int, *, retry_after: float | None = None, message: str = "mock error"
+    status: int, *, retry_after: float | None = None, message: str = "mock error", error_code: str | None = None
 ) -> anthropic.APIStatusError:
     """An API error with the class and headers the real API would give."""
     headers = {"retry-after": str(retry_after)} if retry_after is not None else {}
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    body = {"error": {"message": message, "details": {"error_code": error_code}}} if error_code else None
     response = httpx.Response(status, headers=headers, request=request, json={"error": {"message": message}})
     cls = {
         400: anthropic.BadRequestError,
@@ -79,7 +80,7 @@ def api_error(
         500: anthropic.InternalServerError,
         529: anthropic.OverloadedError,
     }.get(status, anthropic.APIStatusError)
-    return cls(message, response=response, body=None)
+    return cls(message, response=response, body=body)
 
 
 def sample_from_schema(schema: dict) -> Any:
@@ -105,6 +106,10 @@ def sample_from_schema(schema: dict) -> Any:
 
 
 # ---- the mock client ----------------------------------------------------------------------------------------------
+
+
+MIN_CACHE_TOKENS = 512  # shorter prefixes are not cached, without an error
+CACHE_LOOKBACK = 20  # how many blocks before a marker are searched for an older entry
 
 
 class MockStream:
@@ -232,23 +237,44 @@ class MockMessages:
         return text_reply(f"[mock] reply to: {text[:80]}")
 
     def _with_usage(self, message: Message, kw: dict) -> Message:
-        """Fill in token counts and simulate prompt caching on the system prompt and tools."""
-        prefix = json.dumps([kw.get("tools"), kw.get("system")], default=str)
-        total = estimate_tokens([kw.get("tools"), kw.get("system"), kw["messages"]])
+        """Fill in token counts and simulate prompt caching: an entry per marker, read by the longest match."""
         usage = message.usage.model_copy()
-        if "cache_control" in prefix or kw.get("cache_control"):
-            prefix_tokens = estimate_tokens(prefix)
-            if prefix in self._cached_prefixes:
-                usage.cache_read_input_tokens = prefix_tokens
-                usage.cache_creation_input_tokens = 0
-            else:
-                self._cached_prefixes.add(prefix)
-                usage.cache_creation_input_tokens = prefix_tokens
-                usage.cache_read_input_tokens = 0
-            usage.input_tokens = max(total - prefix_tokens, 1)
-        else:
-            usage.input_tokens = total
+        usage.input_tokens = estimate_tokens([kw.get("tools"), kw.get("system"), kw["messages"]])
+        prefixes, markers = _prefixes(kw)
+        if markers:
+            near = {n for marker in markers for n in range(max(marker - CACHE_LOOKBACK, 0), marker + 1)}
+            read = max((estimate_tokens(prefixes[n]) for n in near if prefixes[n] in self._cached_prefixes), default=0)
+            written = hour = 0
+            for n, ttl in markers.items():
+                total = estimate_tokens(prefixes[n])
+                if total < MIN_CACHE_TOKENS:
+                    continue
+                new = max(total - read - written, 0)
+                written += new
+                hour += new if ttl == "1h" else 0
+                self._cached_prefixes.add(prefixes[n])
+            usage.cache_read_input_tokens, usage.cache_creation_input_tokens = read, written
+            usage.cache_creation = CacheCreation(
+                ephemeral_1h_input_tokens=hour, ephemeral_5m_input_tokens=written - hour
+            )
+            usage.input_tokens = max(usage.input_tokens - read - written, 1)
         return message.model_copy(update={"usage": usage, "model": kw.get("model", message.model)})
+
+
+def _prefixes(kw: dict) -> tuple[list[str], dict[int, str]]:
+    """The request up to each block, in the order tools, system, messages, and {block number: ttl} of the markers."""
+    blocks: list[tuple[str, dict]] = [("tools", tool) for tool in kw.get("tools") or []]
+    parts = [("system", kw.get("system") or []), *((m["role"], m["content"]) for m in kw["messages"])]
+    for place, content in parts:
+        blocks += [(place, b) for b in ([{"type": "text", "text": content}] if isinstance(content, str) else content)]
+    prefixes, markers, prefix = [], {}, kw.get("model", "")
+    for n, (place, block) in enumerate(blocks):
+        fields = block if isinstance(block, dict) else block.model_dump()
+        prefix += place + json.dumps({k: v for k, v in fields.items() if k != "cache_control"}, default=str)
+        prefixes.append(prefix)
+        if marker := fields.get("cache_control") or (n == len(blocks) - 1 and kw.get("cache_control")):
+            markers[n] = marker.get("ttl", "5m")
+    return prefixes, markers
 
 
 class MockAnthropic:

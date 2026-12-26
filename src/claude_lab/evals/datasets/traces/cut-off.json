@@ -1,0 +1,18 @@
+{
+  "stop_reason": "max_tokens",
+  "messages": [
+    {
+      "role": "user",
+      "content": "List the steps to restore the backup."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "1. Stop the service.\n2. Copy the archive to the server.\n3. Run the rest"
+        }
+      ]
+    }
+  ]
+}

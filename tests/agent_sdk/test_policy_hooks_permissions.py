@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_lab.agent_sdk.hooks import AuditLog, default_hooks, guard_tools
+from claude_lab.agent_sdk.hooks import AuditLog, RequireTests, default_hooks, guard_tools
 from claude_lab.agent_sdk.permissions import PermissionPolicy
 from claude_lab.agent_sdk.policy import dangerous_bash_reason, is_secret_path, is_within
 from claude_lab.approvals import Answer, Approvals, Mode
@@ -24,13 +24,33 @@ from claude_lab.approvals import Answer, Approvals, Mode
         "rm -rf ~/",
         'cat ".env"',
         "cat<.env;ls",
+        "cat .env*",
+        "rm --recursive --force /",
+        "rm -rf /; ls",
+        "rm -Rf /home",
+        'rm -rf "$HOME"',
+        "git push -fu origin main",
+        "git push origin +main",
+        "git -C repo push --force",
     ],
 )
 def test_dangerous_commands(cmd):
     assert dangerous_bash_reason(cmd)
 
 
-@pytest.mark.parametrize("cmd", ["ls -la", "rm build/old.txt", "git push origin feature", "cat README.md", "pytest -q"])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "ls -la",
+        "ls *",
+        "rm build/old.txt",
+        "rm -rf build/ /home/me/project/dist",
+        "git push origin feature",
+        "git push --follow-tags; rm -f x",
+        "cat README.md",
+        "pytest -q",
+    ],
+)
 def test_ordinary_commands_pass(cmd):
     assert dangerous_bash_reason(cmd) is None
 
@@ -107,3 +127,45 @@ async def test_without_a_user_to_ask_everything_unlisted_is_denied(tmp_path):
     assert (
         await PermissionPolicy(Path(tmp_path)).decide("Write", {"file_path": str(tmp_path / "a")})
     ).behavior == "deny"
+
+
+async def test_an_agent_cannot_stop_with_untested_changes():
+    rule = RequireTests()
+
+    async def use(tool, **args):
+        await rule.watch({"tool_name": tool, "tool_input": args}, None, None)
+
+    async def stop(again=False):
+        return (await rule.before_stop({"stop_hook_active": again}, None, None)).get("decision")
+
+    await use("Read", file_path="a.py")
+    assert await stop() is None
+    await use("Edit", file_path="a.py")
+    await use("Bash", command="git status")
+    assert await stop() == "block" and await stop(again=True) is None  # asked once, never for ever
+    await use("Bash", command="uv run pytest -q")
+    assert await stop() is None
+    await use("Write", file_path="b.py")
+    assert await stop() == "block"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["make check", "npm run test", "go test ./...", "cargo -q test", "./gradlew test", "cd a && python -m pytest"],
+)
+async def test_other_test_commands_count_too(command):
+    rule = RequireTests(untested=True)
+    await rule.watch({"tool_name": "Bash", "tool_input": {"command": command}}, None, None)
+    assert not rule.untested
+
+
+@pytest.mark.parametrize("command", ["cat pytest.ini", "pip install pytest", "git checkout test"])
+async def test_naming_a_test_tool_is_not_a_test_run(command):
+    rule = RequireTests(untested=True)
+    await rule.watch({"tool_name": "Bash", "tool_input": {"command": command}}, None, None)
+    assert rule.untested
+
+
+def test_required_step_keeps_the_other_hooks():
+    hooks = RequireTests().add_to(default_hooks(AuditLog()))
+    assert set(hooks) == {"PreToolUse", "PostToolUse", "Stop"} and len(hooks["PostToolUse"]) == 2

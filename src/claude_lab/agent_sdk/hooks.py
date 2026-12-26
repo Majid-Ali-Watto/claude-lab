@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any
 
 from claude_agent_sdk import HookMatcher
 
-from claude_lab.agent_sdk.policy import dangerous_bash_reason, glob_hits_secrets, is_secret_path
+from claude_lab.agent_sdk.policy import blocked_reason
 from claude_lab.common.safety import redact
 
 
@@ -26,13 +27,8 @@ def _deny(reason: str) -> dict[str, Any]:
 async def guard_tools(input_data: Any, tool_use_id: str | None, context: Any) -> Any:
     """PreToolUse: refuse dangerous shell commands and any access to secrets files."""
     tool, args = input_data.get("tool_name", ""), input_data.get("tool_input", {})
-    if tool == "Bash" and (reason := dangerous_bash_reason(args.get("command", ""))):
-        return _deny(f"Blocked: {reason}.")
-    if any(is_secret_path(args.get(key) or "") for key in ("file_path", "notebook_path", "path")):
-        return _deny("Blocked: secrets file.")
-    if tool == "Grep" and glob_hits_secrets(args.get("glob") or ""):
-        return _deny("Blocked: this glob includes secrets files. Use a narrower one, such as *.py.")
-    return {}
+    reason = blocked_reason(tool, args)
+    return _deny(reason) if reason else {}
 
 
 @dataclass
@@ -61,6 +57,45 @@ class AuditLog:
     @property
     def tools(self) -> list[str]:
         return [e["tool"] for e in self.entries]
+
+
+# Only as the command itself: `cat pytest.ini` or `pip install pytest` is not a test run.
+_CHECK_COMMAND = re.compile(
+    r"(^|[;&|]\s*|\buv run\s+(-\S+\s+)*|\bpython3?\s+-m\s+|\bnpx\s+)"
+    r"(pytest|vitest|jest|unittest|(make|npm|pnpm|yarn|cargo|go|(\./)?gradlew?|mvn)\s+(-\S+\s+|run\s+)*(test|check))\b"
+)
+
+
+@dataclass
+class RequireTests:
+    """PostToolUse and Stop: an agent that changed a file has to run the tests before it may finish.
+
+    A sentence in the prompt is a request that a long run forgets; this always happens. It asks once: with
+    stop_hook_active set the agent was already sent back, and blocking again could go on for ever.
+    """
+
+    untested: bool = False
+
+    async def watch(self, input_data: Any, tool_use_id: str | None, context: Any) -> Any:
+        tool = input_data.get("tool_name")
+        if tool in ("Edit", "Write", "NotebookEdit"):
+            self.untested = True
+        elif tool == "Bash" and _CHECK_COMMAND.search(input_data.get("tool_input", {}).get("command", "")):
+            self.untested = False
+        return {}
+
+    async def before_stop(self, input_data: Any, tool_use_id: str | None, context: Any) -> Any:
+        if not self.untested or input_data.get("stop_hook_active"):
+            return {}
+        return {
+            "decision": "block",
+            "reason": "You changed files after the last test run. Run the tests and fix what fails. "
+            "If you cannot run them, say so in your answer.",
+        }
+
+    def add_to(self, hooks: dict[str, list[HookMatcher]]) -> dict[str, list[HookMatcher]]:
+        after = [*hooks.get("PostToolUse", []), HookMatcher(matcher=None, hooks=[self.watch])]
+        return {**hooks, "PostToolUse": after, "Stop": [HookMatcher(matcher=None, hooks=[self.before_stop])]}
 
 
 def default_hooks(audit: AuditLog | None = None) -> dict[str, list[HookMatcher]]:

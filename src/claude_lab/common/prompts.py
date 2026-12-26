@@ -1,6 +1,12 @@
-"""Prompt building blocks: a structured system prompt and few-shot examples."""
+"""Prompt building blocks: a structured system prompt, few-shot examples and prompt versions kept in files."""
 
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from claude_lab.errors import InputError
+
+PROMPTS = Path(__file__).parent.parent / "prompts"
 
 
 @dataclass(frozen=True)
@@ -49,3 +55,18 @@ TRIAGE_PROMPT = SystemPrompt(
         ),
     ),
 )
+
+
+def load_prompt(name: str, **values: str) -> str:
+    """One version of a prompt from prompts/<name>.md, with its {{placeholders}} filled in.
+
+    A version that is in use is never edited: a change becomes the next number, and the evals compare the two.
+    """
+    path = PROMPTS / f"{name}.md"
+    if not re.fullmatch(r"\w+", name) or not path.is_file():
+        raise InputError(f"No prompt {name!r}. There are: {', '.join(sorted(p.stem for p in PROMPTS.glob('*.md')))}")
+    text = path.read_text().strip()
+    wanted = set(re.findall(r"\{\{(\w+)\}\}", text))
+    if wanted != set(values):  # a missing value would reach the model as the text {{name}}
+        raise InputError(f"Prompt {name!r} needs {sorted(wanted)}, got {sorted(values)}.")
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], text)

@@ -1,0 +1,50 @@
+name: Claude review
+
+# Started by hand, because every run costs money. Needs the repository secret ANTHROPIC_API_KEY.
+# The rules come from the branch this runs on, not from the pull request, so a pull request cannot change them.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the pull request
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  review:
+    name: Review pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Get the diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: gh pr diff "$PR" > "$RUNNER_TEMP/review.diff"
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.358
+
+      # --bare: no hooks, MCP servers or settings from the repository. dontAsk: deny instead of waiting for an answer.
+      - name: Review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          cp .github/claude-review-rules.md "$RUNNER_TEMP/rules.md"
+          cd "$RUNNER_TEMP"
+          claude -p "Review the diff in review.diff" \
+            --bare --model claude-sonnet-5-6 --max-turns 15 --max-budget-usd 1 \
+            --permission-mode dontAsk --tools "Read" \
+            --append-system-prompt-file rules.md --output-format json > result.json
+          jq -r '.result // .subtype' result.json >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.is_error == false' result.json

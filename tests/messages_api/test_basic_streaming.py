@@ -130,3 +130,8 @@ def test_streaming_keeps_partial_text_when_the_stream_breaks(error):
 def test_streaming_error_before_any_text_is_raised():
     with pytest.raises(anthropic.AuthenticationError):
         stream_reply(MockAnthropic([api_error(401)]), model="x", max_tokens=5, messages=[])
+
+
+def test_a_full_context_window_is_not_continued():
+    mock = MockAnthropic([text_reply("cut", stop_reason="model_context_window_exceeded")])
+    assert Assistant(mock).ask("long", auto_continue=2).truncated and len(mock.calls) == 1

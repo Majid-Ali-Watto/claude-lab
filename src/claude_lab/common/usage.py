@@ -16,7 +16,8 @@ class CallUsage:
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
-    cache_write_tokens: int = 0
+    cache_write_tokens: int = 0  # all writes, including the 1-hour ones
+    cache_write_1h_tokens: int = 0
     web_searches: int = 0
     batch: bool = False
 
@@ -38,6 +39,8 @@ class CallUsage:
             output_tokens=usage.output_tokens or 0,
             cache_read_tokens=getattr(usage, "cache_read_input_tokens", None) or 0,
             cache_write_tokens=getattr(usage, "cache_creation_input_tokens", None) or 0,
+            cache_write_1h_tokens=getattr(getattr(usage, "cache_creation", None), "ephemeral_1h_input_tokens", None)
+            or 0,
             web_searches=getattr(getattr(usage, "server_tool_use", None), "web_search_requests", None) or 0,
             batch=batch,
         )
@@ -50,7 +53,12 @@ class CallUsage:
     @property
     def cost_usd(self) -> float:
         tokens = estimate_cost(
-            self.model, self.input_tokens, self.output_tokens, self.cache_read_tokens, self.cache_write_tokens
+            self.model,
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+            self.cache_write_1h_tokens,
         )
         return tokens * (BATCH_DISCOUNT if self.batch else 1.0) + self.web_searches * WEB_SEARCH_USD
 

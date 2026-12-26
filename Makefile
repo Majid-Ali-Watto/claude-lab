@@ -12,15 +12,15 @@ need_q = @test -n "$$Q" || { echo 'Missing message. Use: make $@ Q="your message
 
 .DEFAULT_GOAL := help
 .PHONY: menu help install lint format test check build info model mode sync-token sync-awaitdecision-token \
-        sdk-ask sdk-chat sdk-subagents sdk-decisions sdk-workflow sessions mcp-server \
+        sdk-ask sdk-chat sdk-subagents sdk-decisions sdk-workflow sessions mcp-server mcp-server-http \
         messages-ask messages-chat messages-stream messages-extract messages-tools messages-cache \
-        messages-web messages-document messages-batch \
-        evals evals-sdk
+        messages-web messages-document messages-batch messages-search messages-remember messages-hosted \
+        evals evals-sdk judge traces proxy
 
 help: ## show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-26s %s\n", $$1, $$2}'
 
-menu: ## pick what to run from a list (also: claude-lab with no arguments)
+menu: ## open the interactive prompt (also: claude-lab with no arguments)
 	$(LAB)
 
 # ---- setup and checks
@@ -85,6 +85,9 @@ sessions: ## agent sessions of this folder (continue with: claude-lab sdk chat -
 mcp-server: ## serve the lab's tools over MCP (stdio), for an MCP client to start
 	@$(LAB) mcp-server
 
+mcp-server-http: ## the same over HTTP on 127.0.0.1:8765 (set LAB_MCP_TOKEN)
+	$(LAB) mcp-server --http
+
 evals-sdk: ## smoke evals against the Agent SDK
 	$(SDK) evals
 
@@ -123,5 +126,26 @@ messages-document: ## ask about a file, with citations:  F=report.pdf Q="..."
 messages-batch: ## half-price batch, one prompt on each line:  F=prompts.txt
 	$(MSG) messages batch --file "$(F)"
 
+messages-search: ## answer from text files, or "not found":  F=notes.md Q="..."
+	$(need_q)
+	$(MSG) messages search "$$Q" --file "$(F)"
+
+messages-remember: ## a chat turn with notes kept between sessions:  Q="..."
+	$(need_q)
+	$(MSG) messages remember "$$Q"
+
+messages-hosted: ## a task for Claude Managed Agents (real key only, billed):  Q="..."
+	$(need_q)
+	$(MSG) messages hosted "$$Q"
+
 evals: ## smoke evals against the Messages API
 	$(MSG) evals
+
+judge: ## how well does the model judge agree with people?
+	$(MSG) evals --calibrate-judge
+
+traces: ## diagnose the broken sample runs
+	$(LAB) traces
+
+proxy: ## a server that keeps the API key away from the browser (set LAB_PROXY_TOKEN)
+	$(MSG) proxy

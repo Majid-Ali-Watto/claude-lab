@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     claude_code_oauth_token: SecretStr | None = None
     awaitdecision_url: str = "http://localhost:8077/mcp"
     awaitdecision_token: SecretStr | None = None
+    lab_mcp_token: SecretStr | None = None
+    lab_proxy_token: SecretStr | None = None
 
     @field_validator("lab_feature", "lab_model", "lab_mode", "lab_max_cost_usd", "lab_audit_log", mode="before")
     @classmethod
@@ -68,6 +70,14 @@ class Settings(BaseSettings):
     @property
     def sdk_token(self) -> str:
         return self.claude_code_oauth_token.get_secret_value() if self.claude_code_oauth_token else ""
+
+    @property
+    def mcp_token(self) -> str:
+        return self.lab_mcp_token.get_secret_value() if self.lab_mcp_token else ""
+
+    @property
+    def proxy_token(self) -> str:
+        return self.lab_proxy_token.get_secret_value() if self.lab_proxy_token else ""
 
     @property
     def use_mock(self) -> bool:

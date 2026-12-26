@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from claude_lab.errors import InputError
 from claude_lab.evals.graders import Check, EvalOutput, Grade, contains, max_chars, not_contains
 
 Responder = Callable[[str], EvalOutput]
@@ -50,6 +51,13 @@ class EvalReport:
     def failures(self) -> list[CaseResult]:
         return [r for r in self.results if not r.passed]
 
+    def pass_rates(self) -> dict[str, float]:
+        """Per case, over its repeats."""
+        runs: dict[str, list[bool]] = {}
+        for r in self.results:
+            runs.setdefault(r.case_id, []).append(r.passed)
+        return {case: sum(passed) / len(passed) for case, passed in runs.items()}
+
     def summary(self) -> str:
         return (
             f"{self.pass_rate:.0%} passed ({len(self.results)} runs), "
@@ -75,6 +83,32 @@ def run_evals(cases: list[EvalCase], respond: Responder, *, repeats: int = 1) ->
 def compare(cases: list[EvalCase], responders: dict[str, Responder], *, repeats: int = 1) -> dict[str, EvalReport]:
     """The same cases on several setups (for example two models) to choose on quality versus cost."""
     return {name: run_evals(cases, responder, repeats=repeats) for name, responder in responders.items()}
+
+
+def save_baseline(report: EvalReport, path: Path, *, model: str, prompt: str | None = None) -> None:
+    path.write_text(json.dumps({"model": model, "prompt": prompt, "pass_rates": report.pass_rates()}, indent=2) + "\n")
+
+
+@dataclass
+class Changes:
+    worse: list[str]
+    better: list[str]
+
+
+def compare_with_baseline(report: EvalReport, path: Path) -> Changes:
+    """Case by case: the total can stay the same while one case breaks and another one is fixed.
+
+    Use it before a new prompt version or model release goes live, with the same cases and repeats as the baseline.
+    """
+    try:
+        before = {str(case): float(rate) for case, rate in json.loads(path.read_text())["pass_rates"].items()}
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise InputError(f"{path} is not a saved baseline.") from exc
+    now = report.pass_rates()
+    worse = [f"{c}: {rate:.0%} -> {f'{now[c]:.0%}' if c in now else 'not run'}" for c, rate in before.items()
+             if now.get(c, -1.0) < rate]  # fmt: skip
+    better = [f"{c}: {rate:.0%} -> {now[c]:.0%}" for c, rate in before.items() if now.get(c, 0.0) > rate]
+    return Changes(worse, better)
 
 
 def load_cases(path: Path) -> list[EvalCase]:
