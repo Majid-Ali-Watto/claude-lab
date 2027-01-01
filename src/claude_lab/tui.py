@@ -852,6 +852,8 @@ class ChatApp(App[None]):
             self._reply = None
 
     def _draw_status(self) -> None:
+        if not self.is_running:  # closing: the timer can fire after the widgets are gone
+            return
         status = self.status
         took = int(time.monotonic() - self._since)
         label = "waiting for your answer (Tab goes to the question)" if self._questions else self._label

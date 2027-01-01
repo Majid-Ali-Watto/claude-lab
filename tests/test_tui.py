@@ -178,6 +178,12 @@ async def test_leaving_does_not_hang_on_an_open_question_or_a_running_turn():
         assert app.error is None
 
 
+async def test_the_status_timer_may_still_fire_while_the_app_closes():
+    async with opened(Talking()) as (app, pilot):
+        await pilot.pause()
+    app._draw_status()  # the widgets are gone
+
+
 async def test_the_menu_completes_commands_and_files(tmp_path):
     (tmp_path / "notes.md").touch()
     chat = Talking()
