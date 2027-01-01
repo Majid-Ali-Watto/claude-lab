@@ -441,13 +441,13 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
         config.can_use_tool = PermissionPrompt(app.pick, app.write, app.show, app.progress.paused).decide
         await chat(app.progress, out=app.out, answer=app.answer, pick=app.choose, reader=app.reader, run=app.run_lab)
 
+    if not is_trusted(Path.cwd()):  # without a terminal pick() is None: refused
+        question = (
+            "Do you trust this folder? Its settings can run commands. (Run `claude` here once to save the answer.)"
+        )
+        if not pick(question, [(False, "No, leave"), (True, "Yes, this time")], False):
+            raise LabError("nothing was started: the folder is not trusted. Run `claude` here once to trust it")
     if a.action == "chat":
-        if is_tty() and not is_trusted(Path.cwd()):
-            question = (
-                "Do you trust this folder? Its settings can run commands. (To save the answer, run `claude` here once.)"
-            )
-            if not pick(question, [(True, "Yes, for this chat"), (False, "No, leave")], True):
-                raise LabError("nothing was started: the folder is not trusted")
         try:
             if _full_screen(a):
                 from claude_lab.tui import run_chat

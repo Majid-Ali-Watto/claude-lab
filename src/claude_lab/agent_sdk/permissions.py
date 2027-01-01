@@ -32,6 +32,11 @@ class PermissionPolicy:
         self.decisions.append((tool, result.behavior))
         return result
 
+    def _in_workspace(self, tool: str, path: str | None, args: dict[str, Any]) -> bool:
+        """Whether a call stays in the workspace. A read elsewhere is not free: the user is asked."""
+        places = [path, args.get("pattern") if tool == "Glob" else None]
+        return all(is_within(self.workspace / Path(p).expanduser(), self.workspace) for p in places if p)
+
     async def _decide(self, tool: str, args: dict[str, Any]):
         path = args.get("file_path") or args.get("notebook_path") or args.get("path")
         if path and is_secret_path(path):
@@ -40,7 +45,7 @@ class PermissionPolicy:
             return PermissionResultDeny(message=f"Writes are limited to {self.workspace}.")
         if tool == "Bash" and (reason := dangerous_bash_reason(args.get("command", ""))):
             return PermissionResultDeny(message=f"Blocked: {reason}.")
-        if tool in self.auto_allow:
+        if tool in self.auto_allow and self._in_workspace(tool, path, args):
             return PermissionResultAllow()
         # In a thread: the question blocks, and the event loop has to keep serving the Claude Code process.
         reason = await asyncio.to_thread(self.approvals.refusal, tool, args, is_edit=tool in WRITE_TOOLS)

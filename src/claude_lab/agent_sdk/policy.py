@@ -22,12 +22,16 @@ _DANGEROUS_BASH = [
 ]
 _SECRET_PATHS = re.compile(
     r"(^|/)(\.env(\.[\w.-]+)?|\.credentials\.json|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.pgpass|\.git-credentials|\.npmrc|\.pypirc"
-    r"|\.aws/credentials|\.kube/config|\.docker/config\.json|[^/]+\.(pem|key|p12|pfx))$"
+    r"|\.aws/credentials|\.kube/config|\.docker/config\.json|\.config/gh/hosts\.yml|\.claude\.json|\.?mcp-token"
+    r"|[^/]+\.(pem|key|p12|pfx))$"
 )
+# Folders in the home folder that hold secrets: a Grep there, or in the home folder itself, would print them.
+_SECRET_FOLDERS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config/gh", ".claude")
 # One example of each, for file filters. The folder-specific ones have names too common to match on.
 _SECRET_NAMES = (
     *(".env", ".env.local", ".credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".pgpass"),
-    *(".git-credentials", ".npmrc", ".pypirc", "server.pem", "server.key", "server.p12", "server.pfx"),
+    *(".git-credentials", ".npmrc", ".pypirc", ".claude.json", "mcp-token", ".mcp-token"),
+    *("server.pem", "server.key", "server.p12", "server.pfx"),
 )
 
 
@@ -64,6 +68,12 @@ def is_within(path: str | Path, root: Path) -> bool:
     return True
 
 
+def holds_secrets(folder: str) -> bool:
+    """True for the home folder, one above it, and the folders in it that hold secrets."""
+    home = Path.home()
+    return is_within(home, Path(folder).expanduser()) or any(is_within(folder, home / f) for f in _SECRET_FOLDERS)
+
+
 def blocked_reason(tool: str, args: dict[str, Any]) -> str | None:
     """The rule behind guard_tools (Agent SDK) and .claude/hooks/guard.py (Claude Code)."""
     if tool == "Bash" and (reason := dangerous_bash_reason(args.get("command", ""))):
@@ -72,4 +82,6 @@ def blocked_reason(tool: str, args: dict[str, Any]) -> str | None:
         return "Blocked: secrets file."
     if tool == "Grep" and glob_hits_secrets(args.get("glob") or ""):
         return "Blocked: this glob includes secrets files. Use a narrower one, such as *.py."
+    if tool == "Grep" and holds_secrets(args.get("path") or "."):
+        return "Blocked: this folder holds secrets files. Search a project folder."
     return None

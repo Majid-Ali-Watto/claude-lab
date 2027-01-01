@@ -100,7 +100,7 @@ Long Messages API chats replace their older turns with a summary by themselves (
 
 ### `sdk chat` and `sdk ask` work like Claude Code
 
-They use the system prompt, tools, settings, CLAUDE.md, hooks, skills, plugins, MCP servers and login of your `claude` command, and its sessions: `claude --resume` shows them too. `sdk ask` without a terminal behaves like `claude -p`.
+They use the system prompt, tools, settings, CLAUDE.md, hooks, skills, plugins, MCP servers and login of your `claude` command, and its sessions: `claude --resume` shows them too. `sdk ask` without a terminal behaves like `claude -p`, but both refuse a folder you haven't trusted (run `claude` there once).
 
 - Permissions, "don't ask again", questions from Claude and plans are asked on the terminal. The rules are those of Claude Code: the lab adds no blocks of its own here.
 - `/` commands go to Claude Code (`/compact`, `/clear`, `/context`, your own). `/model`, `/mode`, `/effort` and `/resume` are the lab's. `!command` runs a shell command, `@file` adds a file, Esc stops a turn, Shift+Tab changes the mode, and background tasks report when they end.

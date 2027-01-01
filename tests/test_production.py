@@ -164,8 +164,9 @@ def test_workflow_changes_nothing_without_a_yes(monkeypatch, capsys):
 @pytest.fixture
 def asked(monkeypatch):
     """The configs of `sdk ask` runs, with a fake conversation."""
-    from claude_lab.agent_sdk import sessions
+    from claude_lab.agent_sdk import claude_code, sessions
 
+    monkeypatch.setattr(claude_code, "is_trusted", lambda folder: True)
     seen = []
 
     class Fake:
@@ -200,6 +201,15 @@ def test_sdk_ask_has_the_defaults_of_claude_code(asked, monkeypatch):
     get_settings.cache_clear()
     assert main(["sdk", "ask", "hi", "-q"]) == 0
     assert asked[3].model == "claude-opus-5-6" and "PostToolUse" in asked[3].hooks
+
+
+@pytest.mark.parametrize("action", [["ask", "hi"], ["chat"]])
+def test_an_untrusted_folder_starts_nothing(asked, monkeypatch, capsys, action):
+    from claude_lab.agent_sdk import claude_code
+
+    monkeypatch.setattr(claude_code, "is_trusted", lambda folder: False)
+    assert main(["sdk", *action, "-q"]) == 1
+    assert not asked and "not trusted" in capsys.readouterr().err
 
 
 def test_sdk_options_reach_the_agent(asked):

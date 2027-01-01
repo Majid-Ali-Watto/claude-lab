@@ -77,6 +77,11 @@ async def test_grep_cannot_read_secrets(tool_input):
     assert await guard_tools({"tool_name": "Grep", "tool_input": {"pattern": "KEY", **tool_input}}, None, None)
 
 
+@pytest.mark.parametrize("path", ["~", "/", "~/.claude", "~/.ssh", "~/.config/gh", "~/.claude.json", "/x/mcp-token"])
+async def test_grep_cannot_search_where_secrets_are(path):
+    assert await guard_tools({"tool_name": "Grep", "tool_input": {"pattern": "KEY", "path": path}}, None, None)
+
+
 @pytest.mark.parametrize("tool_input", [{}, {"path": "src"}, {"glob": "*.py"}, {"glob": "src/**/*.{ts,tsx}"}])
 async def test_ordinary_grep_passes(tool_input):
     assert await guard_tools({"tool_name": "Grep", "tool_input": {"pattern": "x", **tool_input}}, None, None) == {}
@@ -104,6 +109,18 @@ async def test_permission_policy(tmp_path):
     assert (await p.decide("Bash", {"command": "sudo rm x"})).behavior == "deny"
     assert (await p.decide("Bash", {"command": "ls"})).behavior == "deny"  # the user said no
     assert asked == ["Write", "Bash"] and len(p.decisions) == 6
+
+
+async def test_reads_are_free_inside_the_workspace_only(tmp_path):
+    p = PermissionPolicy(tmp_path)  # nobody to ask: what is not free is denied
+
+    async def decide(tool, **args):
+        return (await p.decide(tool, args)).behavior
+
+    assert await decide("Grep", pattern="x") == await decide("Grep", pattern="x", path="src") == "allow"
+    assert await decide("Glob", pattern="**/*.py") == await decide("Glob", pattern=f"{tmp_path}/*") == "allow"
+    assert await decide("Read", file_path="/etc/hostname") == await decide("Grep", pattern="x", path="/etc") == "deny"
+    assert await decide("Glob", pattern="/etc/*") == await decide("Glob", pattern="../*") == "deny"
 
 
 async def test_edit_mode_frees_edits_inside_the_workspace_only(tmp_path):
