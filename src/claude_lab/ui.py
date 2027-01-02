@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -231,6 +232,9 @@ class ChatStatus:
     approvals: Approvals = field(default_factory=Approvals)
     permission_mode: str | None = None  # Claude Code's own mode; None in a Messages API chat
     context: float | None = None  # how full it is, in percent
+    usage: dict[str, Any] = field(default_factory=dict)  # more about the context, as Claude Code reports it
+    started: float = field(default_factory=time.monotonic)
+    conversation: Any = None  # the open agent_sdk.sessions.Conversation; None in a Messages API chat
     effort: str | None = None  # None: the default
 
     background: dict[str, str] = field(default_factory=dict)  # running tasks, kept current by the conversation

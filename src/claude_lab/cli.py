@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import re
-import subprocess
+import shutil
 import sys
 import time
 import warnings
@@ -32,7 +32,7 @@ from claude_lab.common.models import DEFAULT_MAX_TOKENS, resolve_model
 from claude_lab.common.prompts import TRIAGE_PROMPT
 from claude_lab.common.safety import mask, redact, wrap_untrusted
 from claude_lab.common.usage import CallUsage, UsageLedger
-from claude_lab.config import ROOT, Feature, env_path, get_settings
+from claude_lab.config import Feature, env_path, get_settings
 from claude_lab.credentials import default_credentials_path, sync_awaitdecision_token, sync_token, upsert_env_var
 from claude_lab.errors import BudgetExceededError, InputError, LabError
 from claude_lab.progress import Progress
@@ -65,8 +65,9 @@ def cmd_info(_: argparse.Namespace) -> None:
         "claude-lab",
         [
             ("LAB_FEATURE", s.lab_feature.value),
-            ("Model", f"{resolve_model(s.lab_model)} (change: claude-lab model)"),
-            ("Mode", f"{s.lab_mode}, {s.lab_mode.about} (change: claude-lab mode)"),
+            ("Chat", "model, mode and effort of Claude Code's settings (change: /model, /mode, /config)"),
+            ("Demo model", f"{resolve_model(s.lab_model)} (change: claude-lab model)"),
+            ("Demo mode", f"{s.lab_mode}, {s.lab_mode.about} (change: claude-lab mode)"),
             ("Messages API", "mock (no ANTHROPIC_API_KEY)" if s.use_mock else "real, key " + mask(s.api_key)),
             ("Claude login", _login_state(s.sdk_token)),
             ("Spending cap", f"${s.lab_max_cost_usd:.2f} for each command or chat"),
@@ -84,19 +85,15 @@ def _login_state(reserve: str) -> str:
 
 
 def cmd_update(_: argparse.Namespace) -> None:
-    """Claude Code comes with the Agent SDK, so a newer SDK brings a newer Claude Code."""
-    from claude_lab.agent_sdk.engine import engine_version
+    from claude_lab.agent_sdk.updates import update
 
-    if not (ROOT / "uv.lock").is_file():
-        raise LabError(
-            "this is an installed package. Run: uv tool upgrade claude-lab --upgrade-package claude-agent-sdk"
-        )
-    before = engine_version()
-    env = {name: value for name, value in os.environ.items() if name != "VIRTUAL_ENV"}  # of another project
-    for command in (["uv", "lock", "--upgrade-package", "claude-agent-sdk"], ["uv", "sync"]):
-        if subprocess.run(command, cwd=ROOT, env=env, check=False).returncode:
-            raise LabError(f"`{' '.join(command)}` failed, see above")
-    print(f"Claude Code: {before} -> {engine_version()}")
+    print(f"Claude Code: {update()}")
+
+
+def cmd_link_claude(_: argparse.Namespace) -> None:
+    from claude_lab.agent_sdk.engine import provide_claude
+
+    print(provide_claude(Path.home() / ".local" / "bin"))
 
 
 def _save_default(key: str, value: str) -> None:
@@ -429,13 +426,12 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
 
     warnings.simplefilter("ignore", CanUseToolShadowedWarning)  # Claude's questions come here in every mode
     settings, progress = get_settings(), Progress(enabled=not a.quiet)
-    model = a.model or (settings.lab_model if "lab_model" in settings.model_fields_set else None)
     mode = a.permission_mode or (SAME_AS[a.mode] if a.mode else None)
     if not mode and settings.lab_mode is not Mode.ASK:  # "ask" leaves it to the settings of Claude Code
         mode = SAME_AS[settings.lab_mode]
     session = _session_to_continue(a)
     config = claude_code_config(
-        model=_engine_model(model) if model else None,
+        model=_engine_model(a.model) if a.model else None,
         permission_mode=mode,
         effort=a.effort,
         max_turns=a.max_turns,
@@ -464,14 +460,24 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
     async def chat(progress: Progress = progress, **screen: Any) -> None:
         nonlocal session_id
         functions: dict[str, Any] = {"answer": show_answer, "first": a.text} | screen
+
+        async def tell_news() -> None:
+            for line in await asyncio.to_thread(_news):
+                functions.get("out", print)(line)
+
+        news = asyncio.create_task(tell_news())
         async with Conversation(config) as conversation:
+            if not mode and is_tty():
+                await conversation.start_like_terminal()
             try:
                 await sdk_chat(conversation, progress, status=status, **functions)
             finally:  # also after Ctrl-C
+                news.cancel()
                 session_id = conversation.session_id
 
     async def on_screen(app: Any) -> None:
         config.partial_messages = True
+        config.extra_args["prompt-suggestions"] = "true"
         config.can_use_tool = PermissionPrompt(app.pick, app.write, app.show, app.progress.paused).decide
         await chat(
             app.progress,
@@ -520,6 +526,17 @@ ENGINE_FLAGS = {
     "plugin-dir": "load a plugin from this folder",
     "settings": "a file or JSON with more settings",
 }
+
+
+def _news() -> list[str]:
+    from claude_lab.agent_sdk.updates import newer_version
+
+    news = (
+        [f"Claude Code has an update (Agent SDK {newest}): /update installs it"] if (newest := newer_version()) else []
+    )
+    if not shutil.which("claude"):
+        news.append("Other programs find no `claude` command. `claude-lab link-claude` makes one for them")
+    return news
 
 
 def _engine_model(name: str) -> str:
@@ -743,6 +760,8 @@ def build_parser() -> argparse.ArgumentParser:
     t.set_defaults(run=cmd_sync_awaitdecision_token)
     u = sub.add_parser("update", aliases=["upgrade"], help="get the newest Claude Code (with its Agent SDK)")
     u.set_defaults(run=cmd_update)
+    u = sub.add_parser("link-claude", help="a `claude` command for other programs, once Claude Code is uninstalled")
+    u.set_defaults(run=cmd_link_claude)
     m = sub.add_parser("messages", help="Messages API demos (LAB_FEATURE=messages_api)")
     m.add_argument("action", choices=[*MESSAGE_ACTIONS, "chat", "batch"])
     m.add_argument("text", nargs="?", default="", help="the message (not needed for chat and batch)")
@@ -826,6 +845,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 LAB_COMMANDS = (
     *("info", "model", "mode", "sync-token", "sync-awaitdecision-token", "update", "upgrade", "messages"),
+    "link-claude",
     *("sdk", "evals", "sessions", "traces", "proxy", "mcp-server"),
 )
 LAB_FLAGS = ("-h", "--help", "--version", "-v", "--verbose")

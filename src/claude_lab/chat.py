@@ -195,6 +195,8 @@ async def sdk_chat(
     status = status or ChatStatus("agent")
     status.permission_mode = mode = conversation.permission_mode
     status.background = conversation.background
+    status.conversation = conversation
+    status.effort = conversation.effort or status.effort
     commands = dict(SDK_COMMANDS)
     for more in (ABOUT, conversation.commands, engine.SCREENS):
         commands |= {name: about for name, about in more.items() if name not in commands}
@@ -204,7 +206,8 @@ async def sdk_chat(
 
     async def read_context() -> None:
         with contextlib.suppress(Exception):  # only for the status bar; a dead process shows with the next message
-            status.model, status.context = await conversation.context()
+            usage = await conversation.context()
+            status.model, status.context, status.usage = usage["model"], usage["percentage"], usage
 
     reading_context = asyncio.create_task(read_context())  # takes a second or two: the user can type meanwhile
 
@@ -254,7 +257,7 @@ async def sdk_chat(
         current = next((v for v, full in known.items() if full == status.model and v != "default"), status.model)
         if model := await asyncio.to_thread(_choose_model, value, current, pick, out, rows or MODEL_OPTIONS):
             await conversation.switch_model(model)
-            status.model = known.get(model, model)
+            status.model, status.effort = known.get(model, model), conversation.effort or status.effort
             out(f"model: {status.model}")
 
     async def show_tasks() -> None:
@@ -278,7 +281,7 @@ async def sdk_chat(
                 case "/effort":
                     if effort := await asyncio.to_thread(_choose_effort, value, status, pick, out):
                         await conversation.switch_effort(None if effort == "default" else effort)
-                        status.effort = None if effort == "default" else effort
+                        status.effort = conversation.effort or (None if effort == "default" else effort)
                         out(f"effort: {effort}")
                 case "/btw":
                     out(f"btw, {value}\n{await conversation.aside(value)}" if value else "usage: /btw QUESTION")
@@ -344,6 +347,14 @@ async def sdk_chat(
             return True
         title = f"This stops what runs in the background: {'; '.join(running.values())}"
         return bool(await asyncio.to_thread(pick, title, [(False, "No, stay here"), (True, "Yes, stop it")], False))
+
+    async def open_beside(line: str, command: str) -> None:
+        outside(lambda: engine.open_beside(line, claude_code_env(get_settings())))
+        await conversation.after_screen(command)
+        if command == "/plugin":
+            await talk("/reload-plugins")
+        else:
+            out("back in the lab")
 
     def own_screen(command: str) -> Callable[[Any], tuple[str | None, Path]]:
         def use(config: Any) -> tuple[str | None, Path]:
@@ -413,10 +424,12 @@ async def sdk_chat(
                 out(f"error: {exc}")
         elif command == "/rewind":
             await reported(rewind())
+        elif needs_screen and command in engine.BESIDE:
+            await reported(open_beside(line, command))
         elif command in ("/resume", "/claude") or needs_screen:
             if command == "/resume":
                 session = value or await asyncio.to_thread(pick_session, pick, conversation.session_id)
-                switch = partial(conversation.switch_session, session) if session else None
+                switch = partial(conversation.switch_session, session, mode) if session else None
             else:
                 switch = partial(conversation.hand_over, mode, own_screen(value if command == "/claude" else line))
             if not switch or not await may_close():

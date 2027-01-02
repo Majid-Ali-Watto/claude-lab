@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 import claude_agent_sdk
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
 from claude_lab.agent_sdk.options import KEEP_VERSION, AgentConfig
 from claude_lab.errors import AgentRunError
@@ -81,6 +82,13 @@ SCREENS = {
     "/whiteboard": "make a Whiteboard artifact",
     "/workflows": "running and finished workflows",
 }
+# Of these, the ones about settings. They open beside the session, which goes on and follows the new settings.
+BESIDE = {
+    *("/access", "/artifacts", "/changelog", "/chrome", "/config", "/diff", "/hooks", "/install-github-app"),
+    *("/install-slack-app", "/keybindings", "/mcp", "/memory", "/mobile", "/permissions", "/plugin", "/powerup"),
+    *("/radio", "/rate-limit-options", "/remote-env", "/sandbox", "/scroll-speed", "/skills", "/status"),
+    *("/statusline", "/stickers", "/terminal-setup", "/theme", "/tui", "/upgrade"),
+}
 ONLY_BARE = ("/config", "/mcp")  # with a value, such as /config theme=dark, they work without a screen
 MOVES_AWAY = ("/background", "/desktop")  # the session goes on elsewhere, so the chat here ends
 
@@ -100,6 +108,43 @@ def become_engine(argv: list[str]) -> NoReturn:
     """Turn this process into Claude Code, so that pipes, signals and the exit code are its own."""
     path = engine_path()
     os.execve(path, [str(path), *(LOGIN.get(argv[0], argv[:1]) if argv else []), *argv[1:]], os.environ | KEEP_VERSION)
+
+
+USED_REQUESTS = (  # those the SDK has no method for: a new Claude Code could drop them
+    *("apply_flag_settings", "background_tasks", "get_settings", "rewind_conversation", "rewind_files"),
+    "side_question",
+)
+
+
+async def dropped_requests() -> list[str]:
+    """The requests of the lab that this Claude Code does not know. Asks without content, so nothing runs or costs."""
+    options = ClaudeAgentOptions(setting_sources=[], strict_mcp_config=True, env=dict(KEEP_VERSION))
+    dropped = []
+    async with ClaudeSDKClient(options) as client:
+        for name in USED_REQUESTS:
+            try:
+                await client._query._send_control_request({"subtype": name, "settings": {}})  # type: ignore[union-attr]
+            except Exception as exc:
+                if "unsupported" in str(exc).lower():
+                    dropped.append(name)
+    return dropped
+
+
+MARK = "# Claude Code from inside claude-lab, for other programs that start `claude`. Written by claude-lab."
+
+
+def provide_claude(folder: Path) -> str:
+    """Write a `claude` command that starts the engine, unless another Claude Code is there. Returns what was done."""
+    target = folder / "claude"
+    if target.is_file() and MARK.encode() not in target.read_bytes()[:400]:
+        return f"{target} is an installed Claude Code and stays. Run `claude-lab link-claude` once it is uninstalled"
+    folder.mkdir(parents=True, exist_ok=True)
+    settings = " ".join(f"{name}={value}" for name, value in KEEP_VERSION.items())
+    new = target.with_name(".claude.new")
+    new.write_text(f'#!/bin/sh\n{MARK}\nexport {settings}\nexec {shlex.quote(str(engine_path()))} "$@"\n')
+    new.chmod(0o755)
+    new.replace(target)
+    return f"{target} starts the Claude Code inside claude-lab"
 
 
 @dataclass(frozen=True)
@@ -128,6 +173,12 @@ def _own_settings(given: str | None) -> dict[str, Any]:
     if not given:
         return {}
     return json.loads(given if given.lstrip().startswith("{") else Path(given).expanduser().read_text())
+
+
+def open_beside(command: str, env: Mapping[str, str]) -> None:
+    """Claude Code's own screen for a setting, without the session."""
+    print(f"Claude Code's own screen for {command}. /exit or Ctrl+D twice goes back to the lab.")
+    run_in_terminal([str(engine_path()), command], os.environ | env)
 
 
 def open_screen(command: str, config: AgentConfig, env: Mapping[str, str]) -> Left:

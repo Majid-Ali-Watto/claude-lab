@@ -14,7 +14,7 @@ Only one is active at a time, chosen by `LAB_FEATURE` in `.env`.
 ```bash
 make install
 cp .env.example .env          # then edit LAB_FEATURE
-make link                     # `claude-lab` works in every folder
+make link                     # installs `claude-lab` for every folder; again after changing the code
 claude-lab login              # only if you never signed in to Claude Code here
 make sync-awaitdecision-token # copies the AwaitDecision token into .env (only for `sdk decisions`)
 make check                    # ruff, mypy and the offline tests
@@ -24,7 +24,7 @@ uv run claude-lab info        # shows what is active
 | `.env` variable | Meaning |
 |---|---|
 | `LAB_FEATURE` | `messages_api` (default) or `sdk`. The other module refuses to run. |
-| `LAB_MODEL`, `LAB_MODE` | Default model and approval mode. Change them with `make model` and `make mode`. |
+| `LAB_MODEL`, `LAB_MODE` | Model and approval mode of the demos and the Messages API. Change them with `make model` and `make mode`. The agent chat follows Claude Code's settings. |
 | `LAB_MAX_COST_USD` | Spending cap for one command, eval run or Messages API chat (default 0.50), but not for `sdk chat` and `sdk ask`. `--max-cost` overrides it. A batch can't be stopped once sent, so it is refused when its highest possible cost is over the cap. |
 | `LAB_AUDIT_LOG` | Optional file that records every tool an agent used, as JSON lines with secrets removed. |
 | `LAB_MCP_TOKEN`, `LAB_PROXY_TOKEN` | Optional tokens that clients of `mcp-server --http` and `proxy` must send. Make one with `openssl rand -hex 32`. |
@@ -115,33 +115,38 @@ claude-lab claude                       # Claude Code's own screen
 
 It uses the same login, settings, CLAUDE.md, hooks, skills, plugins, MCP servers, permission rules and sessions, all from `~/.claude` and `~/.claude.json`. To switch:
 
-1. `rm ~/.local/bin/claude && rm -r ~/.local/share/claude`. **Keep `~/.claude` and `~/.claude.json`.**
-2. `make link`. Other programs that start `claude` need the second link it makes, to the copy inside the SDK. Don't start that one by hand: on its own screen it updates itself, which installs Claude Code again.
+1. `make link` installs the lab in `~/.local/share/uv/tools`, so it does not depend on this folder. It copies `.env` to `~/.config/claude-lab/.env` if there is none yet.
+2. `rm ~/.local/bin/claude && rm -r ~/.local/share/claude`. **Keep `~/.claude` and `~/.claude.json`.**
+3. `claude-lab link-claude` writes a `claude` command for other programs, which starts the copy inside the lab. The chat reminds you while there is none.
+
+Once a day the chat looks on PyPI for a newer version and says so; `/update` or `claude-lab update` installs it. An update that the lab does not work with is taken back. `DISABLE_AUTOUPDATER=1` turns the look-up off.
 
 In the chat:
 
 - Permissions, "don't ask again", questions from Claude and plans are asked on the terminal. The rules are those of Claude Code: the lab adds no blocks of its own here. There is no spending cap or turn limit unless you pass `--max-cost` or `--max-turns`.
-- `/` commands go to Claude Code. Those that need its own screen, such as `/permissions`, `/plugin`, `/login` or `/theme`, open it on the same session; `/exit` or Ctrl+D twice comes back. `/claude` opens it without a command, and so do flags that the lab's chat does not know.
+- `/` commands go to Claude Code. Some need its own screen; `/exit` or Ctrl+D twice comes back. Settings, such as `/permissions`, `/plugin` or `/theme`, open beside the session, which goes on and follows the change. Others, such as `/export`, `/branch` or `/login`, take the session with them, and ask first if that stops background tasks. `/claude` opens that screen without a command, and so do flags that the lab's chat does not know.
+- It starts like `claude` in a terminal: the model and effort of your settings, and auto mode unless `permissions.defaultMode` says otherwise.
+- The full screen follows more of your settings: `theme`, `editorMode: "vim"` with `vimInsertModeRemaps`, `statusLine` and `~/.claude/keybindings.json`. Tab takes the suggested next message.
 - A message typed while Claude works reaches the running turn. `/btw` asks something on the side, `/tasks` lists background tasks, `/rewind` takes back messages and file changes.
 - `!command` runs a shell command and `@file` adds a file or picture.
-- `LAB_MODEL` and `LAB_MODE` count if you set them. `--permission-mode` takes the names of Claude Code.
+- `--permission-mode` takes the names of Claude Code. `LAB_MODE` counts only as `read-only` or `edit`.
 
-| Key | |
+| Key (most can be changed in `keybindings.json`) | |
 |---|---|
 | Esc, Esc Esc | stop the turn; empty the box, or `/rewind` |
-| Shift+Tab, Alt+P | permission mode, model |
-| Ctrl+B | the running command goes on in the background |
+| Shift+Tab, Alt+P, Shift+Up / Down | permission mode, model, effort |
+| Ctrl+B, Ctrl+X Ctrl+K | the running command goes on in the background; stop all background tasks |
 | Ctrl+R | search earlier messages for the typed text |
 | Ctrl+S, Ctrl+G | put the text aside or bring it back; write it in `$EDITOR` |
-| Ctrl+V | paste a picture (needs `wl-clipboard` or `xclip`) |
+| Ctrl+V | paste a picture (with `wl-paste`, `xclip` or the GTK of the desktop) |
 | Ctrl+O, Ctrl+Z, Ctrl+L | open all steps, suspend, redraw |
 
 Different from `claude`:
 
-- It starts by asking before edits and commands, where `claude` starts in auto mode. For the same, put `{"permissions": {"defaultMode": "auto"}}` into `~/.claude/settings.json`, or press Shift+Tab.
-- Vim keys, your own key bindings, the status line, themes, voice and suggested prompts exist only on Claude Code's own screen.
+- Voice and custom themes work only on Claude Code's own screen. A custom theme shows as dark here.
+- The status line command gets no `rate_limits`, `pr`, `worktree` or `prompt_cache`.
 - Going back in the conversation: use `/rewind` in the lab. Done on the other screen, it is lost if you leave before the next message.
-- `/btw`, Ctrl+B, `/rewind`, `/effort` and `/add-dir` use requests that the Python SDK has no public method for. After `claude-lab update`, try them once.
+- Editor integration comes from the VS Code or JetBrains extension, which has its own copy of Claude Code. The lab has none.
 
 `sdk ask` without a terminal behaves like `claude -p`, but refuses a folder you haven't trusted. The other `sdk` commands stay isolated from your settings, with the lab's own rules and caps.
 
@@ -192,6 +197,7 @@ src/claude_lab/
   config.py, credentials.py, errors.py   settings, feature flag, token sync
   approvals.py                           modes and the "may this run?" decision, for both modules
   cli.py                                 `claude-lab` command
+  chat.py, tui.py                        chat loops and the full screen; keys, vim and statusline belong to it
   common/        models + cost, usage ledger, prompts, safety (redaction, untrusted data)
   prompts/       prompt versions as files
   messages_api/  client + mock, basic, streaming, structured, tools, caching,

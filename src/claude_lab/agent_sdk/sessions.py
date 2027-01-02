@@ -1,6 +1,7 @@
 """Sessions: continue, resume, fork and rewind a conversation."""
 
 import asyncio
+import contextlib
 import os
 import re
 from collections.abc import AsyncIterator, Callable
@@ -66,6 +67,7 @@ class Conversation:
         self.session_id = None if config.fork_session else config.resume
         self._model: str | None = None  # the one chosen in this session
         self._waiting: set[str] = set()  # ids of our messages that have no answer yet
+        self.suggestion = ""  # what the user could say next, by Claude Code
         self._cut: tuple[str | None] | None = None  # went back to after this message; only the next turn stores that
 
     async def __aenter__(self) -> "Conversation":
@@ -88,6 +90,11 @@ class Conversation:
         self.known_models: list[dict[str, Any]] = info.get("models", [])  # those this account can use
         self.background: dict[str, str] = {}  # running background tasks: id -> description
         self.permission_mode: str = info.get("current_permission_mode") or "default"
+        self.version = str(info.get("claude_code_version") or "")
+        self.settings: dict[str, Any] = {}
+        self.effort: str | None = None  # the one in use
+        await self.read_settings()
+        self._catch_suggestions()
         self._pump = asyncio.create_task(self._receive())
 
     async def _close(self) -> None:
@@ -104,10 +111,50 @@ class Conversation:
         await self._open()
         self.session_id, self._cut = self._config.resume, None
 
-    async def switch_session(self, session_id: str) -> None:
-        """Leave this session and continue another one."""
+    async def read_settings(self) -> None:
+        """The settings of Claude Code that are in force, from all its files."""
+        with contextlib.suppress(AgentRunError):
+            found = await self._control(subtype="get_settings")
+            self.settings = found.get("effective") or {}
+            self.effort = (found.get("applied") or {}).get("effort")
+
+    async def start_like_terminal(self) -> None:
+        """In a terminal, Claude Code starts in auto mode if no setting says otherwise. Over the SDK it never does."""
+        permissions = self.settings.get("permissions") or {}
+        off = "disable" in (self.settings.get("disableAutoMode"), permissions.get("disableAutoMode"))
+        if not off and not permissions.get("defaultMode"):
+            with contextlib.suppress(AgentRunError):  # not every model and account has it
+                self.permission_mode = await self.switch_mode("auto")
+
+    def _catch_suggestions(self) -> None:
+        """The SDK drops messages it does not know, and a suggestion is one. So look at them before it does."""
+        query = getattr(self._client, "_query", None)
+        if not (read := getattr(query, "receive_messages", None)):
+            return
+
+        async def watched() -> AsyncIterator[dict[str, Any]]:
+            async for message in read():
+                if isinstance(message, dict) and message.get("type") == "prompt_suggestion":
+                    self.suggestion = str(message.get("suggestion") or "")
+                yield message
+
+        query.receive_messages = watched  # type: ignore[union-attr]
+
+    async def switch_session(self, session_id: str, mode: str) -> None:
+        """Leave this session and continue another one, in the same mode."""
         self._model = None
-        await self._reopen(resume=session_id)
+        await self._reopen(resume=session_id, permission_mode=mode)
+
+    async def after_screen(self, command: str) -> None:
+        """Take over what was changed on a screen beside this session. Most settings are followed without this."""
+        await self.read_settings()
+        if command == "/mcp":
+            with sdk_errors():
+                servers = (await self._client.get_mcp_status()).get("mcpServers", [])
+            for server in servers:
+                if server.get("status") in ("needs-auth", "failed"):  # maybe signed in now
+                    with contextlib.suppress(Exception):
+                        await self._client.reconnect_mcp_server(server["name"])
 
     def _stored_session(self) -> str | None:
         """The session for another program: none before the first message, a shorter copy after going back."""
@@ -138,6 +185,7 @@ class Conversation:
     async def switch_effort(self, effort: str | None) -> None:
         await self._control(subtype="apply_flag_settings", settings={"effortLevel": effort})
         self._config = replace(self._config, effort=effort)
+        await self.read_settings()
 
     async def add_folder(self, folder: Path) -> None:
         folders = [*self._config.add_dirs, folder]
@@ -199,7 +247,7 @@ class Conversation:
     async def _send(self, text: str) -> None:
         sent = str(uuid4())
         self._waiting.add(sent)
-        self._cut = None
+        self._cut, self.suggestion = None, ""
         with sdk_errors():
             await self._client.query(_message(text, sent))
 
@@ -289,16 +337,16 @@ class Conversation:
             raise AgentRunError(redact(str(exc))) from exc
         return got["mode"] if got else mode
 
-    async def context(self) -> tuple[str, float]:
-        """The model in use and how full its context is, in percent. Known before the first message, takes a second."""
+    async def context(self) -> dict[str, Any]:
+        """The model in use and how full its context is. Known before the first message, takes a second."""
         with sdk_errors():
-            usage = await self._client.get_context_usage()
-        return usage["model"], usage["percentage"]
+            return dict(await self._client.get_context_usage())
 
     async def switch_model(self, model: str) -> None:
         with sdk_errors():
             await self._client.set_model(model)
         self._model = model
+        await self.read_settings()  # the effort can depend on it
 
     async def rewind_files(self, user_message_id: str) -> None:
         """Restore files to how they were at that message. Needs AgentConfig(checkpoints=True)."""

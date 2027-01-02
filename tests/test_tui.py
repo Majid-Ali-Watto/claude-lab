@@ -230,6 +230,8 @@ async def test_the_menu_completes_commands_and_files(tmp_path):
 async def test_the_chips_change_mode_model_and_effort():
     chat, status = Talking(), ChatStatus("claude-opus-5-6")
     async with opened(chat, status) as (app, pilot):
+        await until(lambda: shown(app, "#model") == ["sonnet-5-6[1m]"])  # its new width moves the chips after it
+        await pilot.pause()
         await pilot.click("#effort")
         await until(lambda: app.focused in app.query("Question OptionList"))
         await pilot.press("4")
@@ -454,3 +456,55 @@ async def test_mode_and_model_change_while_claude_works_without_being_echoed():
         assert not app._queued and not chat.stopped.is_set()
         assert [str(w.content) for w in app.query(".user")] == ["wait"]
         await pilot.press("escape")
+
+
+async def test_the_screen_follows_the_settings_of_claude_code(tmp_path, monkeypatch):
+    chat = Talking()
+    chat.settings = {
+        "theme": "light-daltonized",
+        "editorMode": "vim",
+        "statusLine": {"type": "command", "command": "printf 'my \\033[32mline\\033[0m'"},
+    }
+    config = tmp_path / "claude-config"
+    config.mkdir(exist_ok=True)
+    (config / "keybindings.json").write_text(
+        '{"bindings": [{"context": "Chat", "bindings": {"ctrl+e": "chat:stash", "ctrl+s": null}}]}'
+    )
+    async with opened(chat) as (app, pilot):
+        await until(lambda: shown(app, "#statusline") == ["my line"])
+        assert app.look["back"] == tui.LIGHT["back"] and app.look["good"] == tui.COLORBLIND["good"]
+        assert str(app.screen.styles.background.hex).lower() == tui.LIGHT["back"]
+        await pilot.press(*"one two", "escape", "b", "d", "w")
+        assert app.composer.text == "one " and "-- NORMAL --" in shown(app, "#meter")[0]
+        await pilot.press("u", "v", "0")
+        assert app.composer.selected_text == "one t"
+        await pilot.press("escape", "ctrl+s")
+        assert app.composer.text == "one two"  # the user took this key away
+        await pilot.press("ctrl+e")
+        assert app.composer.text == ""
+        await pilot.press("k")
+        chat.settings = {}  # changed on another screen
+        await until(lambda: not app.composer.vim and not app.query_one("#statusline").display)
+        assert app.look == tui.DARK
+
+
+async def test_a_suggestion_waits_in_the_empty_box():
+    chat = Talking()
+    async with opened(chat) as (app, pilot):
+        await pilot.press("tab")
+        chat.suggestion = "write the README"
+        await until(lambda: "write the README" in str(app.composer.placeholder))
+        app.composer.focus()
+        await pilot.press("tab")
+        assert app.composer.text == "write the README" and not chat.prompts
+        await pilot.press("enter")
+        await until(lambda: chat.prompts == ["write the README"])
+
+
+async def test_keys_change_the_effort_step_by_step():
+    chat, status = Talking(), ChatStatus("claude-opus-5-6", effort="high")
+    async with opened(chat, status) as (_, pilot):
+        await pilot.press("shift+up")
+        await until(lambda: chat.efforts == ["xhigh"])
+        await pilot.press("ctrl+x", "minus")
+        await until(lambda: chat.efforts == ["xhigh", "high"])

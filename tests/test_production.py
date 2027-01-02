@@ -206,7 +206,7 @@ def test_sdk_ask_has_the_defaults_of_claude_code(asked, monkeypatch):
     monkeypatch.setenv("LAB_AUDIT_LOG", "audit.jsonl")
     get_settings.cache_clear()
     assert main(["sdk", "ask", "hi", "-q"]) == 0
-    assert asked[3].model == "claude-opus-5-6" and "PostToolUse" in asked[3].hooks
+    assert asked[3].model is None and "PostToolUse" in asked[3].hooks  # LAB_MODEL is for the demos
 
 
 @pytest.mark.parametrize("action", [["ask", "hi"], ["chat"]])

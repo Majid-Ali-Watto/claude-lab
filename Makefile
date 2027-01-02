@@ -27,15 +27,16 @@ menu: ## open the interactive prompt (also: claude-lab with no arguments)
 install: ## install dependencies
 	uv sync
 
-ENGINE = $(firstword $(wildcard $(CURDIR)/.venv/lib/python3*/site-packages/claude_agent_sdk/_bundled/claude))
+CONFIG = $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/claude-lab
 
-link: ## `claude-lab` in every folder; also `claude`, for other tools, if Claude Code is not installed
-	mkdir -p ~/.local/bin
-	ln -sfn $(CURDIR)/.venv/bin/claude-lab ~/.local/bin/claude-lab
-	@command -v claude >/dev/null || ln -sfn $(ENGINE) ~/.local/bin/claude
-	@ls -l ~/.local/bin/claude-lab ~/.local/bin/claude
+link: ## install a copy as `claude-lab`, for every folder; again after changing the code
+	uv export -q --no-dev --no-emit-project --no-hashes -o .venv/locked.txt
+	uv tool install -q --python "$$(cat .python-version)" --force --reinstall --constraints .venv/locked.txt .
+	@mkdir -p -m 700 $(CONFIG)
+	@[ -f $(CONFIG)/.env ] || [ ! -f .env ] || install -m 600 .env $(CONFIG)/.env
+	cd / && "$$(uv tool dir --bin)/claude-lab" link-claude
 
-update: ## the newest Claude Code, with its Agent SDK
+update: ## the newest Claude Code for this checkout, with its Agent SDK
 	$(LAB) update
 
 lint: ## ruff (rules and formatting) and mypy

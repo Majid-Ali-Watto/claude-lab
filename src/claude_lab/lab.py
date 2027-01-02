@@ -30,6 +30,7 @@ COMMANDS = {
     "/web": Command(("messages", "web"), "answer from the web, with sources", _API, "QUESTION"),
     "/remember": Command(("messages", "remember"), "notes kept between sessions", _API, "MESSAGE"),
     "/info": Command(("info",), "show settings"),
+    "/update": Command(("update",), "get the newest Claude Code, for the next chat"),
     "/evals": Command(("evals",), "run the smoke evals"),
     "/traces": Command(("traces",), "diagnose the broken sample runs"),
     "/sync-token": Command(("sync-token",), "save the Claude login token in the settings file"),

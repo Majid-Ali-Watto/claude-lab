@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,22 +65,27 @@ class Handing(FakeConversation):
         self.handed.append(mode)
         self.session_id = use(claude_code_config())[0]
 
+    async def after_screen(self, command):
+        self.handed.append(command)
+
 
 async def chat_with(conversation, *lines, monkeypatch, pick=lambda *a: None):
     opened, out = [], []
     monkeypatch.setattr(
         engine, "open_screen", lambda command, config, env: opened.append(command) or engine.Left("s-1", Path.cwd())
     )
+    monkeypatch.setattr(engine, "open_beside", lambda line, env: opened.append(f"beside: {line}"))
     await sdk_chat(conversation, Progress(enabled=False), read=inputs(*lines), out=out.append, pick=pick)
     return opened, out
 
 
 async def test_commands_that_need_a_screen_get_one(monkeypatch):
     chat = Handing()
-    lines = ("/theme", "/config", "/config theme=dark", "/claude", "/claude /new-thing x", "/plugin install a", "hi")
+    lines = ("/export", "/config", "/config theme=dark", "/claude", "/claude /new-thing x", "/plugin install a", "hi")
     opened, _ = await chat_with(chat, *lines, monkeypatch=monkeypatch)
-    assert opened == ["/theme", "/config", "", "/new-thing x", "/plugin install a"]
-    assert chat.prompts == ["/config theme=dark", "hi"]
+    assert opened == ["/export", "beside: /config", "", "/new-thing x", "beside: /plugin install a"]
+    assert chat.prompts == ["/config theme=dark", "/reload-plugins", "hi"]
+    assert chat.handed == ["default", "/config", "default", "default", "/plugin"]
 
 
 async def test_background_tasks_are_not_stopped_without_asking(monkeypatch):
@@ -87,9 +93,10 @@ async def test_background_tasks_are_not_stopped_without_asking(monkeypatch):
     chat.background = {"b1": "npm run dev"}
     asked = []
     opened, _ = await chat_with(
-        chat, "/theme", monkeypatch=monkeypatch, pick=lambda title, *_: asked.append(title) or False
+        chat, "/export", "/theme", monkeypatch=monkeypatch, pick=lambda title, *_: asked.append(title) or False
     )
-    assert not opened and "npm run dev" in asked[0]
+    assert opened == ["beside: /theme"]  # settings leave the session, and what it runs, alone
+    assert len(asked) == 1 and "npm run dev" in asked[0]
 
 
 async def test_the_chat_ends_when_the_session_moves_away(monkeypatch):
@@ -98,7 +105,19 @@ async def test_the_chat_ends_when_the_session_moves_away(monkeypatch):
     assert len(chat.handed) == 1 and not chat.prompts
 
 
+def test_other_programs_get_a_claude_command_but_an_installed_one_stays(monkeypatch, tmp_path, fake_engine):
+    fake_engine.write_text('#!/bin/sh\necho "$DISABLE_AUTOUPDATER $*"\n')
+    for _ in range(2):  # also over its own
+        assert "starts the Claude Code" in engine.provide_claude(tmp_path / "bin")
+    done = subprocess.run([tmp_path / "bin" / "claude", "-p", "a b"], capture_output=True, text=True, check=True)
+    assert done.stdout == "1 -p a b\n"
+    (tmp_path / "bin" / "claude").write_text("#!/bin/sh\n# the real one\n")
+    assert "stays" in engine.provide_claude(tmp_path / "bin")
+    assert "the real one" in (tmp_path / "bin" / "claude").read_text()
+
+
 def test_no_command_is_claimed_twice():
+    assert set(engine.SCREENS) > engine.BESIDE
     assert not set(engine.SCREENS) & (set(SDK_COMMANDS) | set(LIVE))
 
 

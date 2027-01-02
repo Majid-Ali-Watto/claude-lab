@@ -39,6 +39,8 @@ class FakeConversation:
     permission_mode = "default"
     session_id = "s-1"
     known_models: ClassVar[list] = []
+    settings: ClassVar[dict] = {}
+    effort, suggestion, version = None, "", "2.1"
 
     def __init__(self):
         self.background = {}
@@ -55,7 +57,7 @@ class FakeConversation:
         self.modes.append(mode)
         return mode
 
-    async def switch_session(self, session_id):
+    async def switch_session(self, session_id, mode):
         self.session_id = session_id
 
     async def stream(self, prompt):
@@ -64,7 +66,7 @@ class FakeConversation:
         yield AgentEvent("result", result=AgentResult(text=f"answer {len(self.prompts)}", cost_usd=0.01, num_turns=1))
 
     async def context(self):
-        return self.models[-1] if self.models else "claude-sonnet-5-6[1m]", 12.4
+        return {"model": self.models[-1] if self.models else "claude-sonnet-5-6[1m]", "percentage": 12.4}
 
     async def switch_model(self, model):
         self.models.append(model)
@@ -492,6 +494,7 @@ async def test_effort_and_folders_change_without_a_new_process(monkeypatch, sdk_
         with pytest.raises(AgentRunError, match="refused") as error:
             await chat.aside("why?")
         assert len(FakeClient.instances) == processes and "abcdefgh" not in str(error.value)
+    sent = [r for r in sent if r["subtype"] != "get_settings"]
     assert sent[0]["settings"] == {"effortLevel": "high"}
     assert sent[2]["settings"]["permissions"]["additionalDirectories"] == [str(tmp_path / "a"), str(tmp_path / "b")]
 
@@ -579,7 +582,8 @@ async def test_moving_to_the_background_waits_until_the_command_can_be_moved(mon
             return self
 
         async def _send_control_request(self, request):
-            asked.append(request["subtype"])
+            if request["subtype"] == "background_tasks":
+                asked.append(request["subtype"])
             if len(asked) == 3:
                 chat.background["b1"] = "a long command"
 
@@ -591,3 +595,59 @@ async def test_moving_to_the_background_waits_until_the_command_can_be_moved(mon
         assert asked == ["background_tasks"] * 3
         with pytest.raises(AgentRunError, match="nothing is running"):
             await chat.to_background()
+
+
+@pytest.mark.parametrize(
+    "settings,modes",
+    [
+        ({}, ["auto"]),
+        ({"permissions": {"defaultMode": "default"}}, []),
+        ({"disableAutoMode": "disable"}, []),
+        ({"permissions": {"disableAutoMode": "disable"}}, []),
+    ],
+)
+async def test_a_terminal_chat_starts_in_auto_mode_unless_a_setting_says_otherwise(
+    monkeypatch, sdk_settings, settings, modes
+):
+    asked = []
+
+    class Controlled(FakeClient):
+        @property
+        def _query(self):
+            return self
+
+        async def _send_control_request(self, request):
+            return {"effective": settings, "applied": {"effort": "xhigh"}}
+
+        async def set_permission_mode(self, mode):
+            asked.append(mode)
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Controlled)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        await chat.start_like_terminal()
+        assert asked == modes and chat.effort == "xhigh"
+        assert chat.permission_mode == ("auto" if modes else "plan")
+
+
+async def test_a_suggestion_is_caught_before_the_sdk_drops_it(monkeypatch, sdk_settings):
+    class Raw:
+        async def receive_messages(self):
+            yield {"type": "prompt_suggestion", "suggestion": "run the tests"}
+
+    class Suggesting(FakeClient):
+        def __init__(self, options):
+            super().__init__(options)
+            self._query = Raw()
+
+        async def receive_messages(self):
+            async for _ in self._query.receive_messages():
+                pass
+            async for message in super().receive_messages():
+                yield message
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Suggesting)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        await asyncio.sleep(0.01)
+        assert chat.suggestion == "run the tests"
+        await chat.ask("something else")
+        assert chat.suggestion == ""

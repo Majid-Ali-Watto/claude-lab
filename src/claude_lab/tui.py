@@ -32,15 +32,21 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Input, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
+from textual.widgets.text_area import Selection
 
+from claude_lab import statusline
 from claude_lab.agent_sdk.runner import AgentEvent, AgentResult
 from claude_lab.approvals import PERMISSION_MODES, Answer
 from claude_lab.chat import LIVE, PROMPT
 from claude_lab.common.safety import redact
+from claude_lab.credentials import default_credentials_path
+from claude_lab.keys import Keys
+from claude_lab.keys import load as load_keys
 from claude_lab.lab import COMMANDS, run_command
 from claude_lab.messages_api.events import LoopEvent
 from claude_lab.progress import SHELL_LINES, THINKING, Progress
 from claude_lab.ui import (
+    EFFORTS,
     ChatStatus,
     CommandCompleter,
     Options,
@@ -50,8 +56,28 @@ from claude_lab.ui import (
     printable,
     run_in_terminal,
 )
+from claude_lab.vim import Vim
 
-GREEN, RED, GREY = "#4caf7d", "#e06c75", "#8a8a90"
+GREY = "#8a8a90"
+DARK = {
+    "back": "#2b2b2e", "text": "#e8e8ea", "soft": "#a0a0a6", "chip": "#434347", "hover": "#5a5a60", "dim": "#8a8a90",
+    "picked": "#5c4034", "line": "#505056", "deep": "#1f1f22", "row": "#38383c", "bad": "#e06c75", "good": "#4caf7d",
+}  # fmt: skip
+LIGHT = {
+    "back": "#faf9f5", "text": "#1f1f22", "soft": "#5f5f66", "chip": "#e4e2da", "hover": "#d3d1c8", "dim": "#77777d",
+    "picked": "#f3d9cd", "line": "#c9c7be", "deep": "#efede6", "row": "#e9e7df", "bad": "#b3313c", "good": "#23794b",
+}  # fmt: skip
+COLORBLIND = {"good": "#3f8fd6", "bad": "#d9822b"}
+
+
+def palette(theme: str) -> dict[str, str]:
+    """The colors for a theme of Claude Code: auto, dark, light, or one of their variants."""
+    if theme == "auto":  # some terminals say what they look like
+        theme = "light" if os.environ.get("COLORFGBG", "").rpartition(";")[2] in ("7", "15") else "dark"
+    colors = LIGHT if theme.startswith("light") else DARK
+    return colors | (COLORBLIND if "daltonized" in theme else {})
+
+
 SHOWN_ITEMS = 120  # every widget on the screen makes each redraw slower
 ANSWER_DELAY = 0.4  # seconds in which a new question takes no answer: those keys were meant for the message box
 SETTINGS = (*LIVE, "/resume", "/rewind", "/claude")  # controls, not messages: not echoed
@@ -84,11 +110,29 @@ class Chip(Static):
         self.app.submit(self.command)  # type: ignore[attr-defined]
 
 
+GTK_PASTE = """
+import sys, gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+found = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_contents(Gdk.Atom.intern("image/png", False))
+sys.stdout.buffer.write(found.get_data() if found else b"")
+"""
+
+
 def clipboard_image() -> Path | None:
     """The picture on the clipboard, saved as a file: Claude Code reads an @file that is an image."""
-    for command in (["wl-paste", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+    commands = (
+        ["wl-paste", "--type", "image/png"],
+        ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+        ["/usr/bin/python3", "-c", GTK_PASTE],  # most desktops have this without installing anything
+    )
+    for command in commands:
         if shutil.which(command[0]):
-            data = subprocess.run(command, capture_output=True, check=False).stdout
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                data = subprocess.run(
+                    command, capture_output=True, check=False, timeout=5, env=os.environ | {"GDK_BACKEND": "x11"}
+                ).stdout
             if data.startswith(b"\x89PNG"):
                 folder = Path(tempfile.mkdtemp(prefix="claude-lab-image-"))  # only for the owner
                 (folder / "pasted.png").write_bytes(data)
@@ -118,7 +162,8 @@ class Step(Vertical):
         self._draw()
 
     def finish(self, output: str, *, is_error: bool = False) -> None:
-        self.output, self.color, self.done = output, RED if is_error else GREEN, True
+        colors = self.app.look  # type: ignore[attr-defined]
+        self.output, self.color, self.done = output, colors["bad" if is_error else "good"], True
         self.set_class(is_error or self.has_class("open"), "open")  # a failure shows itself
         self._draw()
 
@@ -131,8 +176,10 @@ class Step(Vertical):
             return
         body = Text()
         if self.args:
+            colors = self.app.look  # type: ignore[attr-defined]
+            shown = {"red": colors["bad"], "green": colors["good"]}
             for style, line in preview(self.tool, self.args):
-                body.append(redact(line) + "\n", style)
+                body.append(redact(line) + "\n", shown.get(style, style))
         if self.done:
             body.append("OUT ", "bold " + self.color)
             body.append(printable(self.output.rstrip()) or "(no output)")
@@ -371,11 +418,6 @@ class Composer(TextArea):
         Binding("up", "previous", show=False),
         Binding("down", "next", show=False),
         Binding("ctrl+d", "leave_or_delete", show=False),
-        Binding("ctrl+g", "edit_outside", show=False),
-        Binding("ctrl+r", "search", show=False),
-        Binding("ctrl+s", "stash", show=False),
-        Binding("ctrl+v", "paste_image", show=False),
-        Binding("ctrl+underscore", "undo", show=False),
         Binding("ctrl+z", "app.suspend_process", show=False),
     ]
 
@@ -388,6 +430,9 @@ class Composer(TextArea):
         self._at = -1
         self._searched = ""  # what Ctrl+R looks for
         self._stash = ""
+        self.next_prompt = ""  # shown in the empty box
+        self.vim: Vim | None = None
+        self._vim_at = 0  # in a visual mode the cursor is at the end of the selection, not here
 
     @property
     def menu(self) -> OptionList:
@@ -438,8 +483,10 @@ class Composer(TextArea):
     # ---- keys
     async def _on_key(self, event: events.Key) -> None:
         known = self.completer.commands if self.completer else {}
-        if event.key in ("shift+enter", "alt+enter", "ctrl+j"):
-            self.insert("\n")
+        if self._vim_key(event):
+            pass
+        elif event.key in ("tab", "right") and self.next_prompt and not self.text:
+            self.set_text(self.next_prompt)
         elif event.key == "enter" and self._before_cursor().endswith("\\"):
             self.action_delete_left()
             self.insert("\n")
@@ -448,9 +495,8 @@ class Composer(TextArea):
             half_typed = typed.startswith("@") or " @" in typed or (" " not in typed and typed not in known)
             if self._found and (self._moved or half_typed):
                 self.accept(send=True)
-            elif self.text.strip():
-                self.app.submit(self.text)  # type: ignore[attr-defined]
-                self.clear()
+            else:
+                self.action_send()
         elif event.key == "tab" and self._found:
             self.accept(send=False)
         elif event.key == "escape" and self._found:
@@ -462,6 +508,66 @@ class Composer(TextArea):
             return
         event.stop()
         event.prevent_default()
+
+    def _vim_key(self, event: events.Key) -> bool:
+        key = "escape" if event.key == "escape" else event.character if event.is_printable else None
+        if not self.vim or not key or (key == "escape" and self._found):
+            return False
+        mode, text = self.vim.mode, self.text
+        at = self._vim_at if mode.startswith("visual") else self._index(self.cursor_location)
+        if mode == "normal" and key == "/":
+            self.action_search()
+            return True
+        place = self.vim.press(key, text, at)
+        if place is None:
+            return False
+        if mode == "normal" and key in "jk" and place == (text, at) and (not text or self._at >= 0):  # at an edge
+            self._recall(1 if key == "k" else -1)
+            return True
+        self._show_vim(*place)
+        return True
+
+    def _index(self, place: tuple[int, int]) -> int:
+        row, column = place
+        return sum(len(line) + 1 for line in self.text.split("\n")[:row]) + column
+
+    def _place(self, index: int) -> tuple[int, int]:
+        before = self.text[:index].split("\n")
+        return len(before) - 1, len(before[-1])
+
+    def _show_vim(self, text: str, at: int) -> None:
+        if text != self.text:
+            self.replace(text, (0, 0), self.document.end)
+        self._vim_at, place = at, self._place
+        if self.vim and self.vim.mode.startswith("visual"):
+            first, last = self.vim.selection(text, at)
+            self.selection = Selection(place(first), place(min(last, len(text))))
+        else:
+            self.move_cursor(place(at))
+
+    # ---- what keys.py names
+    def action_send(self) -> None:
+        if self.text.strip():
+            self.app.submit(self.text)  # type: ignore[attr-defined]
+            self.clear()
+            if self.vim:
+                self.vim.mode = "insert"
+
+    def action_newline(self) -> None:
+        self.insert("\n")
+
+    def action_clear_box(self) -> None:
+        self.clear()
+
+    def action_effort_up(self, step: int = 1) -> None:
+        levels = list(EFFORTS)[1:]
+        effort = self.app.status.effort  # type: ignore[attr-defined]
+        now = levels.index(effort) if effort in levels else levels.index("medium")
+        wanted = levels[max(0, min(now + step, len(levels) - 1))]
+        self.app.submit(f"/effort {wanted}")  # type: ignore[attr-defined]
+
+    def action_effort_down(self) -> None:
+        self.action_effort_up(-1)
 
     def _move_in_menu(self, step: int) -> bool:
         if self._found:
@@ -514,8 +620,6 @@ class Composer(TextArea):
     def action_paste_image(self) -> None:
         if image := clipboard_image():
             self.attach(str(image))
-        elif not shutil.which("wl-paste") and not shutil.which("xclip"):
-            self.app.notify("Pasting an image needs wl-clipboard (or xclip). Ctrl+Shift+V pastes text")
         else:
             self.action_paste()
 
@@ -589,66 +693,67 @@ class ChatApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "escape", show=False),
-        Binding("shift+tab", "next_mode", show=False, priority=True),
-        Binding("ctrl+o", "toggle_steps", show=False, priority=True),
-        Binding("ctrl+b", "to_background", show=False, priority=True),
-        Binding("ctrl+l", "redraw", show=False),
-        Binding("alt+p", "type_command('/model')", show=False),
     ]
     CSS = """
-    Screen { background: #2b2b2e; color: #e8e8ea; layers: base; }
+    Screen { background: $lab-back; color: $lab-text; layers: base; }
     #header { height: 3; padding: 1 2 0 2; }
     #title { width: auto; max-width: 50%; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
-    #folder { width: 1fr; padding: 0 2; color: #a0a0a6; text-wrap: nowrap; text-overflow: ellipsis; }
-    Chip { width: auto; height: 1; margin-right: 1; padding: 0 1; background: #434347; }
-    Chip:hover, SendButton:hover { background: #5a5a60; }
+    #folder { width: 1fr; padding: 0 2; color: $lab-soft; text-wrap: nowrap; text-overflow: ellipsis; }
+    Chip { width: auto; height: 1; margin-right: 1; padding: 0 1; background: $lab-chip; }
+    Chip:hover, SendButton:hover { background: $lab-hover; }
     #timeline { width: 100%; padding: 0 2; }
     #items { height: auto; min-height: 100%; }
-    * { scrollbar-size-vertical: 1; scrollbar-color: #5a5a60; scrollbar-color-hover: #8a8a90;
-        scrollbar-color-active: #d97757; scrollbar-background: #2b2b2e; scrollbar-background-hover: #2b2b2e;
-        scrollbar-background-active: #2b2b2e; }
+    * { scrollbar-size-vertical: 1; scrollbar-color: $lab-hover; scrollbar-color-hover: $lab-dim;
+        scrollbar-color-active: #d97757; scrollbar-background: $lab-back; scrollbar-background-hover: $lab-back;
+        scrollbar-background-active: $lab-back; }
     OptionList > .option-list--option-highlighted, OptionList:focus > .option-list--option-highlighted
-        { background: #5c4034; color: #ffffff; text-style: bold; }
-    .user { margin: 1 0; padding: 0 1; border: round #505056; }
-    .notice { color: #a0a0a6; margin: 0 0 1 2; }
-    .error { color: #e06c75; }
-    .call { margin: 1 0 0 2; padding: 0 1; background: #1f1f22; }
+        { background: $lab-picked; color: $lab-text; text-style: bold; }
+    .user { margin: 1 0; padding: 0 1; border: round $lab-line; }
+    .notice { color: $lab-soft; margin: 0 0 1 2; }
+    .error { color: $lab-bad; }
+    .call { margin: 1 0 0 2; padding: 0 1; background: $lab-deep; }
     Step { height: auto; }
     Step.subagent { margin-left: 4; }
     Step .head { text-wrap: nowrap; text-overflow: ellipsis; }
-    Step .head:hover { background: #38383c; }
-    Step .body { display: none; margin: 0 0 0 4; padding: 0 1; background: #1f1f22; }
+    Step .head:hover { background: $lab-row; }
+    Step .body { display: none; margin: 0 0 0 4; padding: 0 1; background: $lab-deep; }
     Step.open .body { display: block; }
     Reply { height: auto; margin-top: 1; }
     Reply .dot { width: 2; }
     Reply Markdown { width: 1fr; height: auto; margin: 0; padding: 0; background: transparent; }
-    Footnote { color: #8a8a90; margin: 0 0 1 2; }
-    Footnote:hover { color: #e8e8ea; }
+    Footnote { color: $lab-dim; margin: 0 0 1 2; }
+    Footnote:hover { color: $lab-text; }
     Question { height: auto; margin: 0 0 1 2; padding: 0 1; border: round #d97757; }
     Question OptionList { height: auto; max-height: 14; border: none; padding: 0; background: transparent; }
     Question .title { text-style: bold; }
     #working { height: 1; margin: 0 3; color: #d97757; }
-    #queued { height: auto; max-height: 4; margin: 0 3; color: #a0a0a6; display: none; }
-    #menu { height: auto; max-height: 9; margin: 0 2; border: round #505056; background: transparent; display: none; }
+    #queued { height: auto; max-height: 4; margin: 0 3; color: $lab-soft; display: none; }
+    #menu { height: auto; max-height: 9; margin: 0 2; border: round $lab-line; background: transparent; display: none; }
     FilePicker { height: 18; margin: 0 2; padding: 0 1; border: round #d97757; }
     FilePicker .title { text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
-    FilePicker Input { height: 1; border: none; padding: 0; background: #1f1f22; }
+    FilePicker Input { height: 1; border: none; padding: 0; background: $lab-deep; }
     FilePicker OptionList { height: 1fr; border: none; padding: 0; background: transparent; }
     FilePicker .bar { height: 1; }
-    FilePicker .hint { width: 1fr; color: #a0a0a6; }
+    FilePicker .hint { width: 1fr; color: $lab-soft; }
     FilePicker .add { width: auto; background: #d97757; color: #ffffff; text-style: bold; }
-    #older { display: none; color: #8a8a90; }
-    #composer { height: auto; margin: 0 1 1 1; padding: 0 1; border: round #505056; }
+    #older { display: none; color: $lab-dim; }
+    #composer { height: auto; margin: 0 1 1 1; padding: 0 1; border: round $lab-line; }
     #composer:focus-within { border: round #d97757; }
     Composer { height: auto; min-height: 2; max-height: 10; background: transparent; }
     #toolbar { height: 1; }
-    #meter { width: 1fr; text-align: right; color: #a0a0a6; padding-right: 1; }
+    #meter { width: 1fr; text-align: right; color: $lab-soft; padding-right: 1; }
     SendButton { width: 5; text-align: center; background: #d97757; color: #ffffff; text-style: bold; }
+        #statusline { height: auto; max-height: 5; margin: 0 2 1 2; display: none; }
     """
 
     def __init__(self, chat: Callable[["ChatApp"], Awaitable[object]], *, sessions: bool = False):
+        self.look = DARK
         super().__init__()
         self._chat, self._sessions = chat, sessions
+        self._keys = Keys()
+        self._applied: dict[str, Any] | None = None  # the settings of Claude Code that the screen follows
+        self._described: Any = None  # what the status line was last told
+        self._described_at = 0.0
         self.error: Exception | None = None  # what ended the chat, for the caller to report
         self.progress = ScreenProgress(self)
         self.status = ChatStatus("")
@@ -663,6 +768,65 @@ class ChatApp(App[None]):
         self._on_stop: Callable[[], object] | None = None
         self._last_esc = 0.0
         self._label, self._since = "starting…", time.monotonic()
+
+    def get_theme_variable_defaults(self) -> dict[str, str]:
+        return {f"lab-{name}": color for name, color in self.look.items()}
+
+    async def on_event(self, event: events.Event) -> None:
+        if not (isinstance(event, events.Key) and not event.is_forwarded and self._use_key(event.key)):
+            await super().on_event(event)
+
+    def _use_key(self, key: str) -> bool:
+        in_box = self.focused is not None and self.focused is getattr(self, "composer", None)
+        if in_box and key == "ctrl+x" and self.composer.selected_text:
+            return False  # cuts
+        action = self._keys.press(key)
+        if not action or (action.startswith("box:") and not in_box):
+            return action == ""
+        if action.startswith("submit:"):
+            self.submit(action.removeprefix("submit:"))
+        else:
+            target = self.composer if action.startswith("box:") else self
+            getattr(target, f"action_{action.removeprefix('box:')}")()
+        return True
+
+    def _follow_settings(self, settings: dict[str, Any]) -> None:
+        """Theme, vim keys, own keys and status line, as set for Claude Code."""
+        self._applied = settings
+        self.look = palette(str(settings.get("theme") or "dark"))
+        self.theme = "textual-light" if self.look["back"] == LIGHT["back"] else "textual-dark"
+        self.refresh_css()
+        if settings.get("editorMode") != "vim":
+            self.composer.vim = None
+        elif not self.composer.vim:
+            self.composer.vim = Vim(settings.get("vimInsertModeRemaps") or {})
+        self._keys, problem = load_keys(default_credentials_path().with_name("keybindings.json"))
+        if problem:
+            self.notice(problem, "error")
+        self._described = None
+
+    def _draw_statusline(self) -> None:
+        settings = self._applied or {}
+        line = settings.get("statusLine") or {}
+        shown = bool(line.get("command")) and not settings.get("disableAllHooks")
+        self.query_one("#statusline").display = shown
+        if not shown:
+            return
+        vim = self.composer.vim.mode if self.composer.vim else None
+        status = self.status
+        now = (status.model, status.permission_mode, status.effort, status.cost, status.turns, status.context, vim)
+        every = line.get("refreshInterval")
+        if now == self._described and not (every and time.monotonic() - self._described_at >= max(1, every)):
+            return
+        self._described, self._described_at = now, time.monotonic()
+
+        async def fill() -> None:
+            padding = int(line.get("padding") or 0)
+            text = await statusline.run(line["command"], statusline.describe(status, vim), self.size.width - 4)
+            self.query_one("#statusline", Static).update(Text.from_ansi(text))
+            self.query_one("#statusline").styles.padding = (0, padding)
+
+        self.run_worker(fill(), exclusive=True, group="statusline", exit_on_error=False)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
@@ -686,6 +850,7 @@ class ChatApp(App[None]):
                 yield Chip("", "/effort", id="effort")
                 yield Static(id="meter", markup=False)
                 yield SendButton("↑", id="send", markup=False)
+        yield Static(id="statusline")
 
     def on_mount(self) -> None:
         self.timeline = self.query_one("#timeline", VerticalScroll)
@@ -939,6 +1104,14 @@ class ChatApp(App[None]):
         if not self.is_running:  # closing: the timer can fire after the widgets are gone
             return
         status = self.status
+        chat = status.conversation
+        if chat and chat.settings is not self._applied:
+            self._follow_settings(chat.settings)
+        self._draw_statusline()
+        self.composer.next_prompt = chat.suggestion if chat and not self._busy else ""
+        hint = f"{self.composer.next_prompt}   (Tab)" if self.composer.next_prompt else PLACEHOLDER
+        if self.composer.placeholder != hint:
+            self.composer.placeholder = hint
         took = int(time.monotonic() - self._since)
         label = "waiting for your answer (Tab goes to the question)" if self._questions else self._label
         hint = " · Esc to stop" if self._busy and not self.stopping else ""
@@ -956,7 +1129,8 @@ class ChatApp(App[None]):
             self._set(f"#{name}", text)
         context = "" if status.context is None else f"{status.context:.0f}% context · "
         tasks = f"{len(status.background)} in background · " if status.background else ""
-        self._set("#meter", f"{tasks}{context}${status.cost:.4f}")
+        vim = f"-- {self.composer.vim.mode.upper()} -- " if self.composer.vim else ""
+        self._set("#meter", f"{vim}{tasks}{context}${status.cost:.4f}")
         self._set("#folder", str(Path.cwd()).replace(str(Path.home()), "~", 1))  # /cd can change it
         self._set("#send", "■" if self._busy else "↑")
 
@@ -1087,8 +1261,9 @@ class ChatApp(App[None]):
     def action_redraw(self) -> None:
         self.refresh(layout=True)
 
-    def action_type_command(self, command: str) -> None:
-        self.submit(command)
+    def action_stop_tasks(self) -> None:
+        for task_id in self.status.background:
+            self.run_worker(self.status.conversation.stop_task(task_id), exit_on_error=False)
 
     def action_to_background(self) -> None:
         if self._busy and self.status.to_background:
