@@ -651,3 +651,25 @@ async def test_a_suggestion_is_caught_before_the_sdk_drops_it(monkeypatch, sdk_s
         assert chat.suggestion == "run the tests"
         await chat.ask("something else")
         assert chat.suggestion == ""
+
+
+async def test_a_continued_session_does_not_count_its_old_cost_again(monkeypatch, sdk_settings):
+    class Continued(FakeClient):
+        """Claude Code reports the total of the session, with what earlier processes spent on it."""
+
+        @property
+        def _query(self):
+            return self
+
+        async def _send_control_request(self, request):
+            return {"session": {"total_cost_usd": 2.0}} if request["subtype"] == "get_usage" else {}
+
+        def reply(self, uuid):
+            yield result_message("ok", cost=2.0 + 0.1 * len(self.queries))
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Continued)
+    config = AgentConfig(resume="s-1", max_budget_usd=0.5)
+    async with sessions.Conversation(config, sdk_settings) as chat:
+        assert [round((await chat.ask(q)).cost_usd, 2) for q in ("one", "two")] == [0.1, 0.1]
+        await chat.switch_session("s-2", "default")
+        assert chat._config.max_budget_usd == pytest.approx(0.3)  # what this chat spent, not the session before it

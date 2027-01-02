@@ -31,7 +31,9 @@ Every domain has code here, but not every exam skill is fully covered: [exam-cov
 | | Token counting, history trimming, compaction, paging | `context.py` | |
 | Model Selection and Optimization (12%) | Model catalog, selection by task, cost estimate, budget | `common/models.py` | `options.py` (`model`, `effort`, `max_budget_usd`) |
 | | Usage and cost ledger, spending cap | `common/usage.py` | `runner.py` (`cost_usd`), `options.py` (`max_budget_usd`) |
+| | Fewer tokens: what a chat sends at the start, tools on demand, lean mode | | `tokens.py`, `claude_code.py` (`session_settings`) |
 | Eval, Testing, and Debugging (10%) | Code graders, model grader, repeats, model comparison | `evals/` | `evals/adapters.py` |
+| | Coding tasks with hidden tests in a sandbox, normal and lean chat compared | | `evals/coding.py` |
 | | Judge calibration, saved baseline, diagnosis of broken runs | `evals/calibration.py`, `evals/runner.py`, `evals/diagnosis.py` | |
 | | Offline tests with a mock and a fake `query` | `tests/messages_api/` | `tests/agent_sdk/` |
 | Tools and MCP (10%) | Tool schemas from Pydantic, validation, errors as results | `tools.py` | `tools.py` (in-process MCP, annotations) |
@@ -49,6 +51,6 @@ Every domain has code here, but not every exam skill is fully covered: [exam-cov
 
 ## What was run live
 
-The Agent SDK module was run live with Haiku on 2026-12-26: chat, session fork, subagents, the secrets hook, the plan-execute-review workflow, the MCP server and the smoke evals. Rewinding files, parallel fan-out and the AwaitDecision search were not, and neither were the later additions: the Stop hook in the workflow and the guard hook inside Claude Code. On 2026-12-27 `sdk chat` and `sdk ask` were run live with Haiku in a terminal: permissions, saved rules, a plan, a question from Claude, slash commands, `!`, `/resume`, Esc, mode changes and a background task. The HTTP MCP server and the key proxy were started on a local port on 2026-12-27 and called with and without a token.
+The Agent SDK module was run live with Haiku on 2026-12-26: chat, session fork, subagents, the secrets hook, the plan-execute-review workflow, the MCP server and the smoke evals. Rewinding files, parallel fan-out and the AwaitDecision search were not, and neither were the later additions: the Stop hook in the workflow and the guard hook inside Claude Code. On 2026-12-27 `sdk chat` and `sdk ask` were run live with Haiku in a terminal: permissions, saved rules, a plan, a question from Claude, slash commands, `!`, `/resume`, Esc, mode changes and a background task. The HTTP MCP server and the key proxy were started on a local port on 2026-12-27 and called with and without a token. On 2027-01-02 `evals --coding` was run live: all three tasks passed in the normal and in the lean chat.
 
 The Messages API module has only run against the mock, because no `ANTHROPIC_API_KEY` was available. Managed Agents, search results and raw stream events were tested with the real SDK over a fake network. Token counts, cache hits, memory, the judge calibration, web search, file uploads, refusal fallback and batch timing are simulated, so run `claude-lab messages ask`, `web`, `document`, `search`, `batch` and `evals --calibrate-judge` once with a key before relying on them.

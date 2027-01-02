@@ -57,7 +57,7 @@ def _object(text: str, at: int, which: str) -> tuple[int, int] | None:
 
 
 def _brackets(text: str, at: int, opening: str, closing: str) -> tuple[int, int] | None:
-    depth, start = 0, at if text[at : at + 1] != closing else at - 1
+    depth, start = 0, at if at < len(text) and text[at] != closing else at - 1
     while start >= 0 and not (text[start] == opening and depth == 0):
         depth += (text[start] == closing) - (text[start] == opening)
         start -= 1
@@ -108,6 +108,10 @@ class Vim:
         if self.mode != "insert":
             at = max(_start(text, at), min(at, _end(text, at) - 1))  # on a letter, not behind the last one
         return text, max(0, at)
+
+    def forget(self) -> None:
+        """The text was sent: another one starts, which has nothing to undo."""
+        self.mode, self._keys, self._undo = "insert", "", []
 
     def selection(self, text: str, at: int) -> tuple[int, int]:
         first, last = sorted((self.anchor, at))

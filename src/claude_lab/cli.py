@@ -21,7 +21,7 @@ from dataclasses import replace
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anthropic
 import httpx2 as httpx
@@ -88,6 +88,41 @@ def cmd_update(_: argparse.Namespace) -> None:
     from claude_lab.agent_sdk.updates import update
 
     print(f"Claude Code: {update()}")
+
+
+def cmd_tokens(a: argparse.Namespace) -> int:
+    """Exit code 1 when the prompt is over --max, so that a script can watch it."""
+    from claude_lab.agent_sdk.claude_code import (
+        LEAN_WITHOUT,
+        claude_code_config,
+        is_trusted,
+        session_settings,
+        user_settings,
+    )
+    from claude_lab.agent_sdk.tokens import advice, measure, parts
+
+    if not is_trusted(Path.cwd()):
+        raise LabError("the folder is not trusted. Run `claude-lab` here once to trust it")
+    model = _engine_model(a.model) if a.model else None
+    lean = a.lean or get_settings().lab_lean
+    config = claude_code_config(
+        model=model,
+        disallowed_tools=LEAN_WITHOUT if lean else [],
+        extra_args={"settings": session_settings(None, lean=lean)},
+    )
+    usage = asyncio.run(measure(config))
+    total = usage["totalTokens"]
+    show_table(
+        f"A chat here starts with {total:,} tokens ({usage['model']})",
+        [("Total", f"{total:,}"), *((name, f"{tokens:,}") for name, tokens in parts(usage))],
+    )
+    for line in advice(usage, user_settings().get("env") or {}):
+        print(f"- {line}")
+    if not lean:
+        print(
+            "- `--lean` (or LAB_LEAN=true) leaves out connectors and rarely used tools; see: claude-lab tokens --lean"
+        )
+    return 1 if a.max and total > a.max else 0
 
 
 def cmd_link_claude(_: argparse.Namespace) -> None:
@@ -419,7 +454,15 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
     """`sdk chat` and `sdk ask`: the prompt, tools, settings, login and permission questions of the `claude` command."""
     from claude_agent_sdk import CanUseToolShadowedWarning, HookMatcher
 
-    from claude_lab.agent_sdk.claude_code import PermissionPrompt, claude_code_config, is_trusted, trust
+    from claude_lab.agent_sdk.claude_code import (
+        LEAN_WITHOUT,
+        PermissionPrompt,
+        claude_code_config,
+        is_trusted,
+        session_settings,
+        trust,
+        user_settings,
+    )
     from claude_lab.agent_sdk.runner import AgentResult
     from claude_lab.agent_sdk.sessions import Conversation, fork_at
     from claude_lab.chat import sdk_chat
@@ -430,6 +473,9 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
     if not mode and settings.lab_mode is not Mode.ASK:  # "ask" leaves it to the settings of Claude Code
         mode = SAME_AS[settings.lab_mode]
     session = _session_to_continue(a)
+    lean = a.lean or settings.lab_lean
+    if lean:
+        os.environ["LAB_LEAN"] = "true"  # also for /tokens and the chats started from this one
     config = claude_code_config(
         model=_engine_model(a.model) if a.model else None,
         permission_mode=mode,
@@ -438,9 +484,10 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
         max_budget_usd=a.max_cost,
         resume=fork_at(session) if session and a.fork else session,
         allowed_tools=a.allowed_tools or [],
-        disallowed_tools=a.disallowed_tools or [],
+        disallowed_tools=[*(a.disallowed_tools or []), *(LEAN_WITHOUT if lean else [])],
         add_dirs=[folder.expanduser().resolve() for folder in a.add_dir or []],
-        extra_args={name: value for name in ENGINE_FLAGS if (value := getattr(a, name.replace("-", "_")))},
+        extra_args={name: value for name in ENGINE_FLAGS if (value := getattr(a, name.replace("-", "_")))}
+        | {"settings": session_settings(a.settings, lean=lean)},
         partial_messages=progress.live,
         hooks={"PostToolUse": [HookMatcher(matcher=None, hooks=[audit.record])]} if audit.path else None,
     )
@@ -477,7 +524,8 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
 
     async def on_screen(app: Any) -> None:
         config.partial_messages = True
-        config.extra_args["prompt-suggestions"] = "true"
+        if user_settings().get("promptSuggestionEnabled"):  # one more request after every answer, so only if asked for
+            config.extra_args["prompt-suggestions"] = "true"
         config.can_use_tool = PermissionPrompt(app.pick, app.write, app.show, app.progress.paused).decide
         await chat(
             app.progress,
@@ -654,6 +702,8 @@ def cmd_evals(a: argparse.Namespace) -> int:
     from claude_lab.evals import adapters
     from claude_lab.evals.runner import compare_with_baseline, load_cases, run_evals, save_baseline
 
+    if a.coding:
+        return _coding_evals(a)
     datasets = Path(__file__).parent / "evals" / "datasets"
     mock = a.backend == "messages" and get_settings().use_mock
     model = resolve_model(a.model or get_settings().lab_model)
@@ -688,6 +738,34 @@ def cmd_evals(a: argparse.Namespace) -> int:
         print(f"better: {'; '.join(changes.better) or 'none'}\nworse: {'; '.join(changes.worse) or 'none'}")
         return 1 if changes.worse else 0
     return 1 if report.failures() and not mock else 0
+
+
+def _coding_evals(a: argparse.Namespace) -> int:
+    """The same coding tasks in a normal and in a lean chat."""
+    from claude_lab.agent_sdk.claude_code import LEAN_WITHOUT, claude_code_config, session_settings
+    from claude_lab.evals.coding import TASKS, run_tasks
+
+    get_settings().require(Feature.SDK)
+    if not shutil.which("bwrap"):
+        print("bwrap is not installed: the code that the model writes is checked without a sandbox", file=sys.stderr)
+    failed = 0
+    for lean in (False, True):
+        config = claude_code_config(
+            model=_engine_model(a.model or get_settings().lab_model),
+            permission_mode="acceptEdits",
+            max_turns=30,
+            disallowed_tools=["Bash", *(LEAN_WITHOUT if lean else [])],  # it only edits
+            extra_args={"settings": session_settings(None, lean=lean), "no-session-persistence": None},
+        )
+        found = run_tasks(TASKS * a.repeats, config, max_cost_usd=_max_cost(a) / 2)  # the same for both
+        for got in found:
+            result, setup = "PASS" if got.passed else "FAIL", "lean" if lean else "full"
+            print(f"{result} {setup} {got.task:<12} {got.tokens:>8,} tokens ${got.cost_usd:.4f} {got.problem}")
+        cost = sum(o.cost_usd for o in found)
+        passed, tokens = sum(o.passed for o in found), sum(o.tokens for o in found)
+        print(f"     {passed}/{len(found)} passed, {tokens:,} tokens, ${cost:.4f}", flush=True)
+        failed += len(found) - passed
+    return 1 if failed else 0
 
 
 def _calibrate_judge(a: argparse.Namespace, default: Path, mock: bool) -> int:
@@ -760,6 +838,11 @@ def build_parser() -> argparse.ArgumentParser:
     t.set_defaults(run=cmd_sync_awaitdecision_token)
     u = sub.add_parser("update", aliases=["upgrade"], help="get the newest Claude Code (with its Agent SDK)")
     u.set_defaults(run=cmd_update)
+    u = sub.add_parser("tokens", help="what a chat in this folder costs before its first message, and what to turn off")
+    u.add_argument("--model", help="for this model (default: that of Claude Code's settings)")
+    u.add_argument("--lean", action="store_true", help="as a chat started with --lean")
+    u.add_argument("--max", type=_positive(int), metavar="N", help="exit code 1 when it is more than N tokens")
+    u.set_defaults(run=cmd_tokens, feature=Feature.SDK)
     u = sub.add_parser("link-claude", help="a `claude` command for other programs, once Claude Code is uninstalled")
     u.set_defaults(run=cmd_link_claude)
     m = sub.add_parser("messages", help="Messages API demos (LAB_FEATURE=messages_api)")
@@ -800,6 +883,7 @@ def build_parser() -> argparse.ArgumentParser:
         const="bypassPermissions",
         help="ask nothing at all: only in a sandbox",
     )
+    s.add_argument("--lean", action="store_true", help="chat and ask: fewer tokens, without connectors and rare tools")
     several: dict[str, Any] = {"nargs": "+", "action": "extend", "metavar": "X"}
     s.add_argument(
         "--allowed-tools", "--allowedTools", help="chat and ask: tools that need no yes, as 'Bash(git *)'", **several
@@ -823,6 +907,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--save-baseline", type=Path, metavar="FILE", help="keep the pass rate of every case")
     e.add_argument("--baseline", type=Path, metavar="FILE", help="exit 1 only if a case got worse than in FILE")
     e.add_argument("--calibrate-judge", action="store_true", help="compare the model judge with labels from people")
+    e.add_argument("--coding", action="store_true", help="coding tasks in a normal and a lean agent chat, compared")
     e.set_defaults(run=cmd_evals)
     r = sub.add_parser("sessions", help="list the agent sessions of this folder, to continue one with --resume")
     r.add_argument("--limit", type=_positive(int), default=10)
@@ -845,7 +930,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 LAB_COMMANDS = (
     *("info", "model", "mode", "sync-token", "sync-awaitdecision-token", "update", "upgrade", "messages"),
-    "link-claude",
+    *("link-claude", "tokens"),
     *("sdk", "evals", "sessions", "traces", "proxy", "mcp-server"),
 )
 LAB_FLAGS = ("-h", "--help", "--version", "-v", "--verbose")
@@ -853,27 +938,41 @@ LAB_FLAGS = ("-h", "--help", "--version", "-v", "--verbose")
 
 def _for_claude_code(argv: list[str]) -> list[str]:
     """Arguments written for `claude`, as a command of the lab. Does not return if Claude Code takes them itself."""
+    from claude_lab.agent_sdk.claude_code import LEAN_WITHOUT, session_settings
     from claude_lab.agent_sdk.engine import SUBCOMMANDS, become_engine
 
     first = argv[0]
     if first == "claude":
         become_engine(argv[1:])
-    if first in SUBCOMMANDS or {"-p", "--print"} & set(argv):
+    if first in SUBCOMMANDS:
         become_engine(argv)
+    end = argv.index("--") if "--" in argv else len(argv)
+    options, message = argv[:end], argv[end + 1 :]
+
+    def take_over() -> NoReturn:
+        if "--lean" not in options:
+            become_engine(argv)
+        # Claude Code does not know this flag of the lab: it gets what that stands for.
+        if any(word.partition("=")[0] == "--settings" for word in options):
+            raise InputError("--lean and --settings go together only in the chat of the lab")
+        lean = ["--disallowedTools", ",".join(LEAN_WITHOUT), "--settings", session_settings(None, lean=True)]
+        become_engine([*lean, *(word for word in options if word != "--lean"), *argv[end:]])
+
+    if {"-p", "--print"} & set(options):
+        take_over()
     if re.fullmatch("[a-z][a-z-]*", first) and (
         close := difflib.get_close_matches(first, [*LAB_COMMANDS, *SUBCOMMANDS])
     ):
         build_parser().error(f'unknown command {first!r}. Did you mean {close[0]!r}? As a message: -- "{first}"')
     if not is_tty():  # `claude` prints the answer then, without a chat
-        become_engine(argv)
-    end = argv.index("--") if "--" in argv else len(argv)
-    chat = ["sdk", "chat", *argv[end + 1 :], *argv[:end]]  # the message first: --add-dir would take it as a folder
+        take_over()
+    chat = ["sdk", "chat", *message, *options]  # the message first: --add-dir would take it as a folder
     try:
         _, unknown = build_parser().parse_known_args(chat)
     except _ForOwnScreen:
-        become_engine(argv)
+        take_over()
     if any(word.startswith("-") for word in unknown):
-        become_engine(argv)
+        take_over()
     return chat
 
 

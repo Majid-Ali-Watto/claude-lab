@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from claude_lab import cli
 from claude_lab.agent_sdk import engine
-from claude_lab.agent_sdk.claude_code import claude_code_config
+from claude_lab.agent_sdk.claude_code import claude_code_config, session_settings
 from claude_lab.agent_sdk.options import KEEP_VERSION
 from claude_lab.chat import LIVE, SDK_COMMANDS, sdk_chat
 from claude_lab.config import get_settings
@@ -167,6 +168,36 @@ def test_arguments_of_claude_open_the_chat_of_the_lab(routed, monkeypatch):
     with pytest.raises(SystemExit):
         cli.main(["fix the tests"])
     assert routed[-1] == ("engine", ["fix the tests"])
+
+
+def test_lean_is_said_in_words_of_claude_code_when_it_takes_over(routed, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--lean", "-p", "hi", "--", "--lean is a word here"])
+    got = routed[-1][1]
+    assert got[0] == "--disallowedTools" and "Workflow" in got[1] and "disableClaudeAiConnectors" in got[3]
+    assert got[4:] == ["-p", "hi", "--", "--lean is a word here"]
+    assert cli.main(["--lean", "-p", "hi", "--settings=a.json"]) == 1 and "--settings" in capsys.readouterr().err
+    assert cli.main(["--lean", "hi"]) == 0 and routed[-1][2].lean  # the chat of the lab knows it
+
+
+def test_settings_from_a_file_stay_out_of_the_command_line(fake_engine, tmp_path):
+    """Other users of the computer can read the arguments of a program."""
+    (tmp_path / "s.json").write_text('{"env": {"API_TOKEN": "secret-1"}}')
+    given = session_settings(str(tmp_path / "s.json"), lean=True)
+    assert "secret-1" not in given and json.loads(Path(given).read_text())["env"]["API_TOKEN"] == "secret-1"
+    assert stat.S_IMODE(Path(given).stat().st_mode) == 0o600
+    assert json.loads(session_settings('{"theme": "dark"}'))["theme"] == "dark"  # was on the command line already
+
+    fake_engine.write_text(f'#!/bin/sh\necho "$*" > {tmp_path}/args\n')
+    engine.open_screen("/theme", claude_code_config(extra_args={"settings": given}), {})
+    assert "--settings" in (tmp_path / "args").read_text() and "secret-1" not in (tmp_path / "args").read_text()
+
+
+def test_damaged_settings_are_an_error_message(tmp_path):
+    (tmp_path / "bad.json").write_text("[1]")
+    for given in ("{bad", str(tmp_path / "bad.json")):
+        with pytest.raises(LabError, match="--settings is not a JSON object"):
+            session_settings(given)
 
 
 def test_a_mistyped_command_is_not_a_message(routed, capsys, monkeypatch):

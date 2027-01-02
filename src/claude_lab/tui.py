@@ -129,6 +129,7 @@ def clipboard_image() -> Path | None:
     )
     for command in commands:
         if shutil.which(command[0]):
+            data = b""
             with contextlib.suppress(subprocess.TimeoutExpired):
                 data = subprocess.run(
                     command, capture_output=True, check=False, timeout=5, env=os.environ | {"GDK_BACKEND": "x11"}
@@ -551,7 +552,7 @@ class Composer(TextArea):
             self.app.submit(self.text)  # type: ignore[attr-defined]
             self.clear()
             if self.vim:
-                self.vim.mode = "insert"
+                self.vim.forget()
 
     def action_newline(self) -> None:
         self.insert("\n")

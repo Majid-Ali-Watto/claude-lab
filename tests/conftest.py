@@ -18,8 +18,9 @@ def clean_env(monkeypatch, tmp_path):
         "LAB_AUDIT_LOG",
         "LAB_MCP_TOKEN",
         "LAB_PROXY_TOKEN",
+        "LAB_LEAN",
     )
-    for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWAITDECISION_TOKEN", *lab):
+    for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWAITDECISION_TOKEN", "ENABLE_TOOL_SEARCH", *lab):
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()
     yield

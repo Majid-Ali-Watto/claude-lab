@@ -94,6 +94,11 @@ class Conversation:
         self.settings: dict[str, Any] = {}
         self.effort: str | None = None  # the one in use
         await self.read_settings()
+        if self._config.resume:  # its total goes on from that of the earlier processes
+            with contextlib.suppress(AgentRunError):
+                session = (await self._control(subtype="get_usage")).get("session") or {}
+                self._cost_so_far = session.get("total_cost_usd") or 0.0
+        self._cost_before = self._cost_so_far
         self._catch_suggestions()
         self._pump = asyncio.create_task(self._receive())
 
@@ -105,7 +110,7 @@ class Conversation:
         """Go on in a new process, with what was chosen so far and the rest of the budget: it counts from zero."""
         cap = self._config.max_budget_usd
         if cap is not None:
-            changes["max_budget_usd"] = max(cap - self._cost_so_far, 0.0001)
+            changes["max_budget_usd"] = max(cap - (self._cost_so_far - self._cost_before), 0.0001)
         await self._close()
         self._config = replace(self._config, fork_session=False, continue_last=False, **changes)
         await self._open()
@@ -239,7 +244,7 @@ class Conversation:
     def _note(self, message: Any) -> None:
         """Keep up with changes that Claude Code reports."""
         if isinstance(message, ConversationResetMessage):  # /clear: the running total starts again
-            self._cost_so_far = 0.0
+            self._cost_so_far = self._cost_before = 0.0
         elif isinstance(message, SystemMessage) and message.subtype == "init":
             for name in message.data.get("slash_commands", []):
                 self.commands.setdefault(f"/{name}", "")
@@ -341,6 +346,12 @@ class Conversation:
         """The model in use and how full its context is. Known before the first message, takes a second."""
         with sdk_errors():
             return dict(await self._client.get_context_usage())
+
+    async def connecting(self) -> bool:
+        """Is an MCP server still on its way? Its tools and instructions are not in the prompt yet."""
+        with sdk_errors():
+            servers = (await self._client.get_mcp_status()).get("mcpServers", [])
+        return any(server.get("status") == "pending" for server in servers)
 
     async def switch_model(self, model: str) -> None:
         with sdk_errors():

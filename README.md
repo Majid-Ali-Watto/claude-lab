@@ -26,6 +26,7 @@ uv run claude-lab info        # shows what is active
 | `LAB_FEATURE` | `messages_api` (default) or `sdk`. The other module refuses to run. |
 | `LAB_MODEL`, `LAB_MODE` | Model and approval mode of the demos and the Messages API. Change them with `make model` and `make mode`. The agent chat follows Claude Code's settings. |
 | `LAB_MAX_COST_USD` | Spending cap for one command, eval run or Messages API chat (default 0.50), but not for `sdk chat` and `sdk ask`. `--max-cost` overrides it. A batch can't be stopped once sent, so it is refused when its highest possible cost is over the cap. |
+| `LAB_LEAN` | `true`: agent chats use about half the tokens at the start, see [Fewer tokens](#fewer-tokens). |
 | `LAB_AUDIT_LOG` | Optional file that records every tool an agent used, as JSON lines with secrets removed. |
 | `LAB_MCP_TOKEN`, `LAB_PROXY_TOKEN` | Optional tokens that clients of `mcp-server --http` and `proxy` must send. Make one with `openssl rand -hex 32`. |
 | `ANTHROPIC_API_KEY` | Pay-as-you-go API key. Empty means the Messages API uses the mock. |
@@ -126,7 +127,7 @@ In the chat:
 - Permissions, "don't ask again", questions from Claude and plans are asked on the terminal. The rules are those of Claude Code: the lab adds no blocks of its own here. There is no spending cap or turn limit unless you pass `--max-cost` or `--max-turns`.
 - `/` commands go to Claude Code. Some need its own screen; `/exit` or Ctrl+D twice comes back. Settings, such as `/permissions`, `/plugin` or `/theme`, open beside the session, which goes on and follows the change. Others, such as `/export`, `/branch` or `/login`, take the session with them, and ask first if that stops background tasks. `/claude` opens that screen without a command, and so do flags that the lab's chat does not know.
 - It starts like `claude` in a terminal: the model and effort of your settings, and auto mode unless `permissions.defaultMode` says otherwise.
-- The full screen follows more of your settings: `theme`, `editorMode: "vim"` with `vimInsertModeRemaps`, `statusLine` and `~/.claude/keybindings.json`. Tab takes the suggested next message.
+- The full screen follows more of your settings: `theme`, `editorMode: "vim"` with `vimInsertModeRemaps`, `statusLine` and `~/.claude/keybindings.json`. With `promptSuggestionEnabled: true`, Tab takes the suggested next message.
 - A message typed while Claude works reaches the running turn. `/btw` asks something on the side, `/tasks` lists background tasks, `/rewind` takes back messages and file changes.
 - `!command` runs a shell command and `@file` adds a file or picture.
 - `--permission-mode` takes the names of Claude Code. `LAB_MODE` counts only as `read-only` or `edit`.
@@ -150,6 +151,15 @@ Different from `claude`:
 
 `sdk ask` without a terminal behaves like `claude -p`, but refuses a folder you haven't trusted. The other `sdk` commands stay isolated from your settings, with the lab's own rules and caps.
 
+### Fewer tokens
+
+`claude-lab tokens` shows what a chat in this folder costs before its first message, and what you could turn off. It does not ask the model, so it is free. `--max N` makes it a check for scripts.
+
+- Tool definitions are loaded only when needed, even if your settings say `"ENABLE_TOOL_SEARCH": "auto"`. With that value a message sent in the first seconds carries up to 50,000 tokens more, and the prompt cache is lost afterwards. `"false"` is respected.
+- `--lean`, or `LAB_LEAN=true` for every chat, leaves out the claude.ai connectors (your own MCP servers stay), the tools behind `/loop`, `/workflows`, `/code-review` findings and messages to other sessions, and the descriptions of the skills you use least. It works in the chat, in `sdk ask` and with `claude-lab -p`; only there it can't be combined with `--settings`.
+- Suggested next messages cost one more request after every answer, so they appear only with `"promptSuggestionEnabled": true` in your settings.
+- The effort counts most: thinking is output, the most expensive kind of token. `/effort medium` for everyday work, more for hard problems.
+
 ### Compare two prompt versions or models
 
 ```bash
@@ -158,6 +168,8 @@ uv run claude-lab evals --prompt triage_v2 --repeats 5 --baseline v1.json    # e
 ```
 
 The versions are files in `src/claude_lab/prompts/`. For a new model, use the same `--dataset` twice with another `--model`. `evals/datasets/golden.jsonl` has 12 general cases.
+
+`uv run claude-lab evals --coding --repeats 3` gives small coding tasks to a normal and a `--lean` chat and compares results, tokens and cost. Hidden tests decide, and run in a sandbox when `bwrap` is installed. Run it before and after a change to what a chat sends.
 
 ### Exit codes
 
@@ -204,8 +216,8 @@ src/claude_lab/
                  context, multimodal, server_tools, batches, resilience,
                  retrieval, memory, hosted (Managed Agents), key_proxy
   agent_sdk/     options, claude_code (work like `claude`), engine (Claude Code itself), runner, tools, subagents, hooks, permissions, policy,
-                 sessions, mcp_servers, stdio_server, http_server, structured, workflows
-  evals/         graders, runner, adapters (score either module), calibration, diagnosis, datasets/
+                 sessions, mcp_servers, stdio_server, http_server, structured, workflows, updates, tokens (what a chat costs at the start)
+  evals/         graders, runner, adapters (score either module), coding (real agent chats), calibration, diagnosis, datasets/
 .claude/         CLAUDE.md, settings, guard hook, rules, agent, skill and command for Claude Code
 plugins/         the lab-tools plugin, listed in .claude-plugin/marketplace.json
 tests/           mirrors src/, no network

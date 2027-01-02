@@ -106,6 +106,18 @@ async def test_limit_errors_raise_with_the_reason(sdk_settings):
         r.raise_for_error()
 
 
+async def test_a_run_that_hit_a_limit_keeps_its_cost(sdk_settings):
+    class Limited(FakeQuery):
+        """As the SDK does it: the result first, then an error about the same."""
+
+        async def __call__(self, **kw):
+            yield result_message("", is_error=True, subtype="error_max_turns", cost=0.4)
+            raise ProcessError("failed", exit_code=1, stderr="Claude Code returned an error result")
+
+    r = await run_agent("hi", AgentConfig(), settings=sdk_settings, query_fn=Limited())
+    assert r.failed and r.cost_usd == 0.4
+
+
 async def test_missing_cli_and_process_errors_are_wrapped(sdk_settings):
     with pytest.raises(AgentRunError, match="not found"):
         await run_agent("hi", AgentConfig(), settings=sdk_settings, query_fn=FakeQuery(error=CLINotFoundError("x")))

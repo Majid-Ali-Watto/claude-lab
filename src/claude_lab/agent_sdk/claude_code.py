@@ -19,7 +19,9 @@ from typing import Any
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 from claude_agent_sdk.types import PermissionMode, PermissionUpdate, ToolPermissionContext
 
+from claude_lab.agent_sdk.engine import own_settings, settings_argument
 from claude_lab.agent_sdk.options import AgentConfig
+from claude_lab.credentials import default_credentials_path
 from claude_lab.errors import LabError
 
 NO = "no"
@@ -40,6 +42,56 @@ def claude_code_config(**changes: Any) -> AgentConfig:
         "checkpoints": True,  # for /rewind
     }
     return AgentConfig(**(defaults | changes))
+
+
+def _user_settings_file() -> Path:
+    return default_credentials_path().with_name("settings.json")
+
+
+def _settings_in(file: Path) -> dict[str, Any]:
+    try:
+        found = json.loads(file.read_text())
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def user_settings() -> dict[str, Any]:
+    """~/.claude/settings.json. What is in force, from all files, is Conversation.settings, once one is open."""
+    return _settings_in(_user_settings_file())
+
+
+# Left out of a lean chat: 5,500 tokens in every prompt, for /loop, /workflows, /code-review and messages to other
+# sessions. Its settings leave out the claude.ai connectors too, such as Figma or Google Drive, and describe only the
+# skills that are used most: of the others Claude sees the name.
+LEAN_SKILLS_CHARS = "12000"
+LEAN_WITHOUT = ["Workflow", "ScheduleWakeup", "ReportFindings", "ShareOnboardingGuide", "ListAgents"]
+
+
+TOOL_SEARCH = "ENABLE_TOOL_SEARCH"
+
+
+def _tool_search() -> str:
+    """Its value for a session in this folder: the folder's settings count before the user's, those before the shell."""
+    files = [Path(".claude") / "settings.local.json", Path(".claude") / "settings.json", _user_settings_file()]
+    values = [(_settings_in(file).get("env") or {}).get(TOOL_SEARCH) for file in files]
+    return str(next(filter(None, values), None) or os.environ.get(TOOL_SEARCH, ""))
+
+
+def session_settings(given: str | None, *, lean: bool = False) -> str:
+    """The value of --settings: what the user passed with it, and tool definitions only on demand.
+
+    With "auto", Claude Code sends them all until the connected servers have enough of them. A message that is sent
+    before that carries up to 50,000 tokens more, and the cached prompt is lost when they disappear.
+    """
+    settings = own_settings(given)
+    env = settings.setdefault("env", {})
+    if str(env.get(TOOL_SEARCH) or _tool_search()).startswith("auto"):
+        env[TOOL_SEARCH] = "true"
+    if lean:
+        settings.setdefault("disableClaudeAiConnectors", True)
+        env.setdefault("SLASH_COMMAND_TOOL_CHAR_BUDGET", LEAN_SKILLS_CHARS)
+    return settings_argument(settings, given)
 
 
 def _state_file() -> Path:

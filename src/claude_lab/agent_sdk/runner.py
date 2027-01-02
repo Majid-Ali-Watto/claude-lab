@@ -138,11 +138,11 @@ class MessageTranslator:
         self.background = {} if background is None else background  # running tasks, kept up to date here
         self.result = AgentResult()
         self._last_text = ""
-        self._finished = False
+        self.finished = False
 
     def finish(self) -> AgentResult:
         """The result once the stream has ended. A stream without a result message is a failure, not an empty answer."""
-        if not self._finished:
+        if not self.finished:
             self.result.is_error = True
             self.result.errors = ["the session ended without a result"]
         return self.result
@@ -208,7 +208,7 @@ class MessageTranslator:
                         )
                     )
         elif isinstance(message, ResultMessage):
-            self._finished = True
+            self.finished = True
             r = self.result
             r.text = message.result or self._last_text
             r.session_id = message.session_id
@@ -252,10 +252,14 @@ async def stream_agent(
     options = build_options(config, settings)
     source = _as_stream(prompt) if (config.can_use_tool or config.hooks) else prompt
     translator = MessageTranslator()
-    with sdk_errors():
-        async for message in query_fn(prompt=source, options=options):
-            for event in translator.feed(message):
-                yield event
+    try:
+        with sdk_errors():
+            async for message in query_fn(prompt=source, options=options):
+                for event in translator.feed(message):
+                    yield event
+    except AgentRunError:
+        if not translator.finished:
+            raise  # otherwise the SDK repeats what the result says, which has the cost too
     yield AgentEvent("result", result=translator.finish())
 
 

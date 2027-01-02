@@ -62,12 +62,18 @@ def update() -> str:
     """Install the newest SDK and keep it only if the lab works with it. Returns what happened."""
     before, old = engine_version(), version(PACKAGE)
     old_lock = LOCK.read_bytes() if LOCK.is_file() else None
-    if old_lock is None:
-        _uv("pip", "install", "--python", sys.executable, "--upgrade-package", PACKAGE, PACKAGE)
-    else:
-        _uv("lock", "--upgrade-package", PACKAGE)
-        _uv("sync")
-    if problem := _problem():
+    try:
+        if old_lock is None:
+            _uv("pip", "install", "--python", sys.executable, "--upgrade-package", PACKAGE, PACKAGE)
+        else:
+            _uv("lock", "--upgrade-package", PACKAGE)
+            _uv("sync")
+        problem = _problem()
+    except LabError:
+        if old_lock is not None:  # otherwise the next `uv sync` would install what was never tried
+            LOCK.write_bytes(old_lock)
+        raise
+    if problem:
         if old_lock is None:
             _uv("pip", "install", "--python", sys.executable, f"{PACKAGE}=={old}")
         else:

@@ -3,6 +3,8 @@
 Only this copy is used, never a `claude` on PATH: that one can be uninstalled, or be a link to this one.
 """
 
+import functools
+import hashlib
 import json
 import os
 import shlex
@@ -17,7 +19,7 @@ import claude_agent_sdk
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
 from claude_lab.agent_sdk.options import KEEP_VERSION, AgentConfig
-from claude_lab.errors import AgentRunError
+from claude_lab.errors import AgentRunError, InputError
 from claude_lab.ui import run_in_terminal
 
 LOGIN = {"login": ["auth", "login"], "logout": ["auth", "logout"]}
@@ -111,7 +113,7 @@ def become_engine(argv: list[str]) -> NoReturn:
 
 
 USED_REQUESTS = (  # those the SDK has no method for: a new Claude Code could drop them
-    *("apply_flag_settings", "background_tasks", "get_settings", "rewind_conversation", "rewind_files"),
+    *("apply_flag_settings", "background_tasks", "get_settings", "get_usage", "rewind_conversation", "rewind_files"),
     "side_question",
 )
 
@@ -168,11 +170,31 @@ def _flags(config: AgentConfig) -> list[str]:
     return flags + [part for folder in config.add_dirs for part in ("--add-dir", str(folder))]
 
 
-def _own_settings(given: str | None) -> dict[str, Any]:
+def own_settings(given: str | None) -> dict[str, Any]:
     """What the user passed with --settings: JSON, or the path of a file with it."""
     if not given:
         return {}
-    return json.loads(given if given.lstrip().startswith("{") else Path(given).expanduser().read_text())
+    text = given if given.lstrip().startswith("{") else Path(given).expanduser().read_text()
+    try:
+        return dict(json.loads(text))
+    except (ValueError, TypeError) as exc:
+        raise InputError(f"--settings is not a JSON object: {exc}") from None
+
+
+@functools.cache
+def _private_folder() -> tempfile.TemporaryDirectory[str]:
+    return tempfile.TemporaryDirectory(prefix="claude-lab-")  # only for the owner, and removed at the end
+
+
+def settings_argument(settings: dict[str, Any], given: str | None) -> str:
+    """The value for --settings. What came from a file stays in one: other users can read a command line."""
+    text = json.dumps(settings)
+    if not given or given.lstrip().startswith("{"):
+        return text
+    file = Path(_private_folder().name) / f"{hashlib.sha256(text.encode()).hexdigest()[:16]}.json"
+    file.touch(mode=0o600)
+    file.write_text(text)
+    return str(file)
 
 
 def open_beside(command: str, env: Mapping[str, str]) -> None:
@@ -183,12 +205,13 @@ def open_beside(command: str, env: Mapping[str, str]) -> None:
 
 def open_screen(command: str, config: AgentConfig, env: Mapping[str, str]) -> Left:
     """Claude Code's own screen on the session of `config`, until the user leaves it."""
-    settings = _own_settings(config.extra_args.get("settings"))
+    given = config.extra_args.get("settings")
+    settings = own_settings(given)
     with tempfile.TemporaryDirectory(prefix="claude-lab-") as folder:
         report = Path(folder) / "end.json"  # written at each session end (/clear and /resume too); the last one counts
         hook = {"type": "command", "command": f"cat > {shlex.quote(str(report))}"}
         settings.setdefault("hooks", {}).setdefault("SessionEnd", []).append({"hooks": [hook]})
-        argv = [str(engine_path()), *_flags(config), "--settings", json.dumps(settings)]
+        argv = [str(engine_path()), *_flags(config), "--settings", settings_argument(settings, given)]
         argv += ["--resume", config.resume] if config.resume else []
         print(f"Claude Code's own screen for {command or 'this session'}. /exit or Ctrl+D twice goes back to the lab.")
         run_in_terminal([*argv, *([command] if command else [])], os.environ | env)

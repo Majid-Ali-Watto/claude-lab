@@ -1,3 +1,5 @@
+import random
+
 import pytest
 
 from claude_lab.vim import Vim
@@ -77,10 +79,37 @@ def typed(text, at, keys, remaps=None):
         ("", 0, "xdwdd$wbe", "", 0),
         ("abc", 0, "dfz", "abc", 0),
         ("abc", 0, "d<esc>x", "bc", 0),
+        ("", 0, "di(ci{<esc>vi[<esc>", "", 0),
+        ("x\n", 2, "di(", "x\n", 2),
     ],
 )
 def test_keys(text, at, keys, result, end):
     assert typed(text, at, keys) == (result, end, "normal")
+
+
+def test_random_keys_never_break_the_text_or_the_place():
+    keys = [*"hjklwbeWBE0$^gGfFtT;,%xrsSdcyDCYpPJ~uU.vVoOaAiI<>/123(){}[]\"' q\n", "escape"]
+    dice = random.Random(7)
+    for _ in range(400):
+        text, vim = "".join(dice.choices("ab .,\n(){}[]\"'1", k=dice.randrange(25))), Vim({"jj": "<Esc>"})
+        at = dice.randint(0, len(text))
+        for _ in range(60):
+            key = dice.choice(keys)
+            place = vim.press(key, text, at)
+            if place is not None:
+                text, at = place
+            elif vim.mode == "insert" and len(key) == 1:
+                text, at = text[:at] + key + text[at:], at + 1
+            first, last = vim.selection(text, at)
+            assert 0 <= at <= len(text) and 0 <= first <= last, (key, text, at)
+
+
+def test_a_sent_message_cannot_come_back_with_undo():
+    vim = Vim(mode="normal")
+    assert vim.press("x", "sent", 0) == ("ent", 0)
+    vim.forget()
+    vim.press("escape", "new", 3)
+    assert vim.press("u", "new", 2) == ("new", 2)
 
 
 def test_insert_mode_leaves_the_letters_alone_and_two_keys_can_mean_escape():

@@ -7,6 +7,7 @@ Two secrets, one switch and a few defaults:
   LAB_MODEL, LAB_MODE      default model and approval mode (`claude-lab model`, `claude-lab mode`).
   LAB_MAX_COST_USD         spending cap of one command or chat, for both backends.
   LAB_AUDIT_LOG            optional file that records every tool an agent used.
+  LAB_LEAN                 "true": agent chats without rarely used tools and connectors, to save tokens.
 """
 
 import os
@@ -50,6 +51,7 @@ class Settings(BaseSettings):
     lab_mode: Mode = Mode.ASK
     lab_max_cost_usd: float = Field(default=0.50, gt=0)
     lab_audit_log: Path | None = None
+    lab_lean: bool = False
     anthropic_api_key: SecretStr | None = None
     claude_code_oauth_token: SecretStr | None = None
     awaitdecision_url: str = "http://localhost:8077/mcp"
@@ -57,7 +59,9 @@ class Settings(BaseSettings):
     lab_mcp_token: SecretStr | None = None
     lab_proxy_token: SecretStr | None = None
 
-    @field_validator("lab_feature", "lab_model", "lab_mode", "lab_max_cost_usd", "lab_audit_log", mode="before")
+    @field_validator(
+        "lab_feature", "lab_model", "lab_mode", "lab_max_cost_usd", "lab_audit_log", "lab_lean", mode="before"
+    )
     @classmethod
     def _blank_is_default(cls, value: Any, info: ValidationInfo) -> Any:
         """`LAB_MODE=` in .env means "not set"."""

@@ -30,6 +30,7 @@ COMMANDS = {
     "/web": Command(("messages", "web"), "answer from the web, with sources", _API, "QUESTION"),
     "/remember": Command(("messages", "remember"), "notes kept between sessions", _API, "MESSAGE"),
     "/info": Command(("info",), "show settings"),
+    "/tokens": Command(("tokens",), "what a chat here costs before its first message"),
     "/update": Command(("update",), "get the newest Claude Code, for the next chat"),
     "/evals": Command(("evals",), "run the smoke evals"),
     "/traces": Command(("traces",), "diagnose the broken sample runs"),

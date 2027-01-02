@@ -163,6 +163,7 @@ def test_workflow_changes_nothing_without_a_yes(monkeypatch, capsys):
     assert len(seen) == 1 and "the plan" in captured.out and "not approved" in captured.err
 
 
+SETTINGS = '{"env": {}}'
 ID = "2f47f8a0-4f10-4360-aee0-804b4ee2de76"
 
 
@@ -227,8 +228,25 @@ def test_sdk_options_reach_the_agent(asked, monkeypatch):
     args = ["--add-dir", "..", "--allowedTools", "Bash(git *)", "Edit", "--permission-mode", "manual", "--agent", "x"]
     assert main(["sdk", "ask", "hi", *args, "-q"]) == 0
     c = asked[1]
-    assert (c.allowed_tools, c.permission_mode, c.extra_args) == (["Bash(git *)", "Edit"], "default", {"agent": "x"})
+    assert (c.allowed_tools, c.permission_mode, c.extra_args) == (
+        ["Bash(git *)", "Edit"],
+        "default",
+        {"agent": "x", "settings": SETTINGS},
+    )
     assert c.add_dirs == [Path("..").resolve()]
+
+
+@pytest.mark.parametrize("by_setting", [True, False])
+def test_a_lean_run_leaves_out_rare_tools(asked, monkeypatch, by_setting):
+    if by_setting:
+        monkeypatch.setenv("LAB_LEAN", "true")
+        get_settings.cache_clear()
+    else:
+        monkeypatch.setenv("LAB_LEAN", "")  # what the run sets is undone after the test
+    flags = [] if by_setting else ["--lean"]
+    assert main(["sdk", "ask", "hi", "-q", "--disallowedTools", "Bash", "--mode", "edit", *flags]) == 0
+    assert asked[0].disallowed_tools[0] == "Bash" and "Workflow" in asked[0].disallowed_tools
+    assert "disableClaudeAiConnectors" in asked[0].extra_args["settings"]
 
 
 def test_bad_arguments_and_version(capsys):
