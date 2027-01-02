@@ -29,7 +29,14 @@ def test_sdk_auth_uses_token_and_blanks_the_api_key(sdk_settings):
 def test_api_key_never_reaches_the_sdk_process():
     s = Settings(_env_file=None, lab_feature=Feature.SDK, anthropic_api_key="sk-ant-should-not-leak")
     env = sdk_env(s)
-    assert "sk-ant-should-not-leak" not in env.values() and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert "sk-ant-should-not-leak" not in env.values() and env["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+
+def test_the_token_in_env_is_only_used_without_a_login(sdk_settings, tmp_path):
+    """It expires: a stale one must not replace a login that works."""
+    (tmp_path / "claude-config").mkdir()
+    (tmp_path / "claude-config" / ".credentials.json").write_text("{}")
+    assert build_options(AgentConfig(), sdk_settings).env["CLAUDE_CODE_OAUTH_TOKEN"] == ""
 
 
 def test_awaitdecision_token_goes_in_the_environment_not_the_arguments(sdk_settings):

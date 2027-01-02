@@ -39,13 +39,13 @@ def read_oauth_token(path: Path | None = None) -> OAuthToken:
     try:
         data = json.loads(path.read_text())
     except FileNotFoundError:
-        raise CredentialsError(f"{path} not found. Run `claude login` first.") from None
+        raise CredentialsError(f"{path} not found. Run `claude-lab login` first.") from None
     except (OSError, json.JSONDecodeError) as exc:
         raise CredentialsError(f"Cannot read {path}: {exc}") from exc
     oauth = data.get("claudeAiOauth") or {}
     token = oauth.get("accessToken")
     if not token:
-        raise CredentialsError(f"No claudeAiOauth.accessToken in {path}. Run `claude login`.")
+        raise CredentialsError(f"No claudeAiOauth.accessToken in {path}. Run `claude-lab login`.")
     return OAuthToken(token, oauth.get("expiresAt"), oauth.get("subscriptionType"))
 
 
@@ -82,7 +82,7 @@ def sync_token(env_path: Path, credentials_path: Path | None = None) -> str:
     upsert_env_var(env_path, TOKEN_VAR, token.access_token)
     status = f"{TOKEN_VAR} written to {env_path} ({mask(token.access_token)}, plan: {token.subscription or 'unknown'})"
     if token.expired:
-        status += ". It has expired: run any `claude` command to refresh it, then sync again"
+        status += ". It has expired: send a message in `claude-lab` to refresh it, then sync again"
     return status
 
 

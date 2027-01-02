@@ -4,9 +4,8 @@ import json
 import pytest
 from claude_agent_sdk.types import PermissionRuleValue, PermissionUpdate, ToolPermissionContext
 
-from claude_lab.agent_sdk import options
-from claude_lab.agent_sdk.claude_code import PermissionPrompt, claude_code_config, is_trusted
-from claude_lab.agent_sdk.options import build_options
+from claude_lab.agent_sdk.claude_code import PermissionPrompt, claude_code_config, is_trusted, trust
+from claude_lab.agent_sdk.options import KEEP_VERSION, build_options
 
 RULE = PermissionUpdate(
     type="addRules", rules=[PermissionRuleValue("Bash", "make test")], behavior="allow", destination="localSettings"
@@ -82,14 +81,14 @@ async def test_a_plan_is_approved_with_a_mode_or_sent_back():
 
 def test_options_are_those_of_the_claude_command(monkeypatch, sdk_settings, tmp_path):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-    monkeypatch.setattr(options.shutil, "which", lambda _: "/bin/claude")
     o = build_options(claude_code_config(), sdk_settings)
-    assert (o.setting_sources, o.strict_mcp_config, o.cli_path) == (None, False, "/bin/claude")
+    assert (o.setting_sources, o.strict_mcp_config) == (None, False)
+    assert o.cli_path is None and o.enable_file_checkpointing  # the engine inside the SDK, never a `claude` on PATH
     assert (o.permission_mode, o.max_turns, o.max_budget_usd, o.model) == (None,) * 4
     assert o.env["CLAUDE_CODE_OAUTH_TOKEN"] == sdk_settings.sdk_token  # no login on this computer
     (tmp_path / ".credentials.json").write_text("{}")
     env = build_options(claude_code_config(), sdk_settings).env
-    assert env == {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": ""}  # Claude Code renews its own login
+    assert env == {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", **KEEP_VERSION}  # it renews its own login
 
 
 def test_trust_is_read_from_claude_code(monkeypatch, tmp_path):
@@ -97,3 +96,12 @@ def test_trust_is_read_from_claude_code(monkeypatch, tmp_path):
     assert not is_trusted(tmp_path)
     (tmp_path / ".claude.json").write_text(json.dumps({"projects": {"/a": {"hasTrustDialogAccepted": True}, "/b": {}}}))
     assert is_trusted(tmp_path.__class__("/a/sub")) and not is_trusted(tmp_path.__class__("/b"))
+
+
+def test_trust_is_saved_next_to_what_is_there(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    (tmp_path / ".claude.json").write_text(json.dumps({"theme": "dark", "projects": {str(tmp_path): {"x": 1}}}))
+    trust(tmp_path)
+    saved = json.loads((tmp_path / ".claude.json").read_text())
+    assert saved == {"theme": "dark", "projects": {str(tmp_path): {"x": 1, "hasTrustDialogAccepted": True}}}
+    assert is_trusted(tmp_path / "sub") and [p.name for p in tmp_path.iterdir()] == [".claude.json"]  # no lock left

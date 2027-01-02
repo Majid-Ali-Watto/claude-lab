@@ -4,7 +4,7 @@ import time
 from typing import ClassVar
 
 import pytest
-from claude_agent_sdk import SDKSessionInfo, SessionMessage, TextBlock, ToolUseBlock
+from claude_agent_sdk import ForkSessionResult, SDKSessionInfo, SessionMessage, SystemMessage, TextBlock, ToolUseBlock
 from claude_agent_sdk.types import ConversationResetMessage
 
 from claude_lab.agent_sdk import sessions
@@ -38,8 +38,10 @@ class FakeConversation:
     commands: ClassVar[dict] = {"/compact": "make it shorter", "/server:tool (MCP)": ""}
     permission_mode = "default"
     session_id = "s-1"
+    known_models: ClassVar[list] = []
 
     def __init__(self):
+        self.background = {}
         self.prompts, self.models, self.modes, self.own_events = [], [], [], []
 
     async def between_turns(self, until):
@@ -74,6 +76,12 @@ async def test_sdk_chat_takes_message_after_message_until_exit():
     total = await sdk_chat(chat, Progress(enabled=False), read=read, out=out.append)
     assert chat.prompts == ["first", "second"] and chat.models == ["claude-sonnet-5-5"]
     assert "answer 1" in out and "answer 2" in out and total == pytest.approx(0.02)
+
+
+async def test_a_chat_can_start_with_a_message():
+    chat, out = FakeConversation(), []
+    await sdk_chat(chat, Progress(enabled=False), first="fix it", read=inputs("then this"), out=out.append)
+    assert chat.prompts == ["fix it", "then this"] and "\u276f fix it" in out
 
 
 async def test_sdk_chat_survives_a_failed_turn():
@@ -251,6 +259,7 @@ async def test_resume_shows_when_a_session_was_used_and_where_it_was_left(monkey
     def stored(role, content):
         return SessionMessage(type=role, uuid="u", session_id="old", message={"role": role, "content": content})
 
+    monkeypatch.setattr(FakeConversation, "session_id", "other")
     transcript = [
         stored("user", "first question"),
         stored("assistant", [{"type": "text", "text": "first answer"}]),
@@ -272,7 +281,8 @@ async def test_resume_shows_when_a_session_was_used_and_where_it_was_left(monkey
     chat = FakeConversation()
     await sdk_chat(chat, Progress(enabled=False), read=inputs("/resume"), out=out.append, pick=pick)
     assert rows == ["3h ago   my work"] and chat.session_id == "old"
-    assert out[-2:] == ["\u276f what is a?", "a file"]
+    shown = ["\u276f first question", "first answer", "\u276f what is a?", "a file"]
+    assert out[-5:] == [*shown, "session: old"]
 
 
 class FakeClient:
@@ -413,3 +423,171 @@ async def test_long_shell_output_is_cut_on_screen_but_not_for_the_model():
     chat, out = FakeConversation(), []
     await sdk_chat(chat, Progress(enabled=False), read=inputs("!seq 50", "sum?"), out=out.append)
     assert "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n… +40 lines" in out and "\n50\n" in chat.prompts[0]
+
+
+def system(subtype, **data):
+    return SystemMessage(subtype=subtype, data=data)
+
+
+async def test_a_message_sent_during_a_turn_is_waited_for(monkeypatch, sdk_settings):
+    class Slow(FakeClient):
+        """Answers the first message alone; what came in meanwhile gets a turn of its own."""
+
+        def reply(self, uuid):
+            done = result_message(f"reply {len(self.queries)}")
+            done.user_message_uuids = [uuid]
+            yield done
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Slow)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        turn = chat.stream("one")
+        sending = asyncio.ensure_future(anext(turn))
+        await asyncio.sleep(0)
+        await chat.steer("two")
+        results = [(await sending).result.text] + [e.result.text async for e in turn]
+        assert len(results) == 2 and (await chat.ask("three")).text == "reply 3"
+
+        monkeypatch.setattr(sessions, "NEXT_TURN_SECONDS", 0.01)
+        turn = chat.stream("four")
+        await anext(turn)
+        chat._waiting.add("lost")  # a message that Claude Code drops must not hang the chat
+        assert [e async for e in turn] == []
+
+
+async def test_only_background_tasks_and_hooks_are_reported(monkeypatch, sdk_settings):
+    class Noisy(FakeClient):
+        def reply(self, uuid):
+            yield system("task_notification", task_id="fg", status="completed", summary="a long command")
+            yield system("informational", content="Stop says: run the tests")
+            yield system("background_tasks_changed", tasks=[{"task_id": "bg", "description": "dev server"}])
+            yield system("task_notification", task_id="bg", status="failed", summary="dev server")
+            yield result_message("ok")
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Noisy)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        notes = [e.text async for e in chat.stream("q") if e.kind == "note"]
+        assert notes == ["Stop says: run the tests", "background task failed: dev server"]
+        assert chat.background == {"bg": "dev server"}
+
+
+async def test_effort_and_folders_change_without_a_new_process(monkeypatch, sdk_settings, tmp_path):
+    sent = []
+
+    class Controlled(FakeClient):
+        @property
+        def _query(self):
+            return self
+
+        async def _send_control_request(self, request):
+            sent.append(request)
+            if request["subtype"] == "side_question":
+                raise Exception("token=" + "abcdefgh" * 2 + " refused")
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Controlled)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        processes = len(FakeClient.instances)
+        await chat.switch_effort("high")
+        await chat.add_folder(tmp_path / "a")
+        await chat.add_folder(tmp_path / "b")
+        with pytest.raises(AgentRunError, match="refused") as error:
+            await chat.aside("why?")
+        assert len(FakeClient.instances) == processes and "abcdefgh" not in str(error.value)
+    assert sent[0]["settings"] == {"effortLevel": "high"}
+    assert sent[2]["settings"]["permissions"]["additionalDirectories"] == [str(tmp_path / "a"), str(tmp_path / "b")]
+
+
+class Rewinding(FakeConversation):
+    files: ClassVar[list] = ["/p/a.py"]
+
+    def __init__(self):
+        super().__init__()
+        self.undone = []
+
+    async def files_since(self, message_id):
+        return self.files
+
+    async def rewind_files(self, message_id):
+        self.undone.append(("files", message_id))
+
+    async def rewind(self, message_id):
+        self.undone.append(("conversation", message_id))
+
+
+@pytest.mark.parametrize(
+    "what,undone", [("both", ["files", "conversation"]), ("files", ["files"]), ("conversation", ["conversation"])]
+)
+async def test_rewind_takes_back_a_message_and_the_files(monkeypatch, what, undone):
+    past = [sessions.Exchange("one", "1", "id-1"), sessions.Exchange("two", "2", "id-2")]
+    monkeypatch.setattr(sessions, "exchanges", lambda session_id: past)
+    chat, out, returned, picks = Rewinding(), [], [], iter([1, what])
+    await sdk_chat(
+        chat, Progress(enabled=False), read=inputs("/rewind"), out=out.append, pick=lambda *_: next(picks),
+        give_back=returned.append,
+    )  # fmt: skip
+    assert chat.undone == [(kind, "id-2") for kind in undone]
+    assert returned == (["two"] if "conversation" in undone else []) and "back to before: two" in out[-1]
+
+
+async def test_going_back_is_kept_when_another_program_gets_the_session(monkeypatch, sdk_settings, tmp_path):
+    answers = {"rewound": True, "precedingAssistantUuid": "a-1"}
+
+    class Controlled(FakeClient):
+        async def get_context_usage(self):
+            return {"model": "m", "percentage": 1}
+
+        @property
+        def _query(self):
+            return self
+
+        async def _send_control_request(self, request):
+            return answers
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Controlled)
+    monkeypatch.setattr(sessions, "get_session_info", lambda session_id, folder: session_id)
+    copies = []
+
+    def copy(session_id, folder, up_to_message_id):
+        copies.append((session_id, up_to_message_id))
+        return ForkSessionResult("shorter")
+
+    monkeypatch.setattr(sessions, "fork_session", copy)
+    given = []
+
+    def use(config):
+        given.append(config.resume)
+        return config.resume, tmp_path
+
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        await chat.ask("one")
+        await chat.rewind("u-2")
+        await chat.hand_over("default", use)  # Claude Code has not stored the shorter conversation yet
+        assert given == ["shorter"] and copies == [("s-1", "a-1")]
+        await chat.ask("two")
+        await chat.hand_over("default", use)
+        assert len(copies) == 1
+        answers["rewound"], answers["error"] = False, "stale target"
+        with pytest.raises(AgentRunError, match="stale target"):
+            await chat.rewind("u-9")
+
+
+async def test_moving_to_the_background_waits_until_the_command_can_be_moved(monkeypatch, sdk_settings):
+    asked = []
+
+    class Controlled(FakeClient):
+        @property
+        def _query(self):
+            return self
+
+        async def _send_control_request(self, request):
+            asked.append(request["subtype"])
+            if len(asked) == 3:
+                chat.background["b1"] = "a long command"
+
+    monkeypatch.setattr(sessions, "ClaudeSDKClient", Controlled)
+    monkeypatch.setattr(sessions, "BACKGROUND_RETRY_SECONDS", 0)
+    async with sessions.Conversation(AgentConfig(), sdk_settings) as chat:
+        chat._waiting.add("running turn")
+        await chat.to_background()
+        assert asked == ["background_tasks"] * 3
+        with pytest.raises(AgentRunError, match="nothing is running"):
+            await chat.to_background()

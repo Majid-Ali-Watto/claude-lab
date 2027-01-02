@@ -59,7 +59,8 @@ class AgentResult:
     def raise_for_error(self) -> "AgentResult":
         """subtypes like error_max_turns and error_max_budget_usd mean a limit stopped the run."""
         if self.failed:
-            raise AgentRunError(f"Agent stopped ({self.subtype or 'error'}): {'; '.join(self.errors) or self.text}")
+            reason = self.subtype if self.subtype.startswith("error") else "error"  # an API error says "success"
+            raise AgentRunError(f"Agent stopped ({reason}): {'; '.join(self.errors) or self.text}")
         return self
 
 
@@ -123,8 +124,8 @@ def _system_event(subtype: str, data: dict[str, Any]) -> list[AgentEvent]:
             return [AgentEvent("mode", mode=data["permissionMode"])]
         case "compact_boundary":
             return [AgentEvent("note", "conversation compacted")]
-        case "task_notification":
-            return [AgentEvent("note", f"background task {data.get('status')}: {data.get('summary', '')}")]
+        case "informational":  # what a hook has to say
+            return [AgentEvent("note", str(data.get("content", "")).strip())]
         case "api_retry":
             return [AgentEvent("note", f"retrying ({data.get('error')}, attempt {data.get('attempt')})")]
     return []
@@ -133,7 +134,8 @@ def _system_event(subtype: str, data: dict[str, Any]) -> list[AgentEvent]:
 class MessageTranslator:
     """Turns SDK messages into AgentEvents and builds the AgentResult. Shared by one-shot runs and chats."""
 
-    def __init__(self) -> None:
+    def __init__(self, background: dict[str, str] | None = None) -> None:
+        self.background = {} if background is None else background  # running tasks, kept up to date here
         self.result = AgentResult()
         self._last_text = ""
         self._finished = False
@@ -158,6 +160,13 @@ class MessageTranslator:
                     mode=str(data.get("permissionMode", "")),
                 )
             )
+        elif isinstance(message, SystemMessage) and message.subtype == "background_tasks_changed":
+            self.background.clear()
+            self.background.update({t["task_id"]: t["description"] for t in message.data.get("tasks", [])})
+        elif isinstance(message, SystemMessage) and message.subtype == "task_notification":
+            if message.data.get("task_id") in self.background:  # every long command sends one, also in the foreground
+                text = f"background task {message.data.get('status')}: {message.data.get('summary', '')}"
+                events.append(AgentEvent("note", text))
         elif isinstance(message, SystemMessage):
             events += _system_event(message.subtype, message.data)
         elif isinstance(message, StreamEvent):
@@ -222,7 +231,7 @@ def sdk_errors() -> Iterator[None]:
     try:
         yield
     except CLINotFoundError as exc:
-        raise AgentRunError("Claude Code CLI not found. Install it: npm i -g @anthropic-ai/claude-code") from exc
+        raise AgentRunError("Claude Code not found inside the Agent SDK. Run `uv sync` again") from exc
     except ProcessError as exc:
         raise AgentRunError(redact(f"Claude Code exited with code {exc.exit_code}: {exc.stderr or exc}")) from exc
     except (CLIConnectionError, ClaudeSDKError) as exc:

@@ -1,13 +1,15 @@
 """Make an SDK run behave like the `claude` command.
 
 A bare SDK run is not Claude Code: it has a minimal system prompt and nobody to answer a permission question.
-Three things close the gap: the claude_code prompt, the user's own settings, login and `claude` program, and a
-prompt on the terminal for permissions, questions from Claude and plans.
+Three things close the gap: the claude_code prompt, the user's own settings and login, and a prompt on the
+terminal for permissions, questions from Claude and plans. engine.py has the rest: what needs its own screen.
 """
 
 import asyncio
+import contextlib
 import json
 import os
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -18,6 +20,7 @@ from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 from claude_agent_sdk.types import PermissionMode, PermissionUpdate, ToolPermissionContext
 
 from claude_lab.agent_sdk.options import AgentConfig
+from claude_lab.errors import LabError
 
 NO = "no"
 OTHER = "other"
@@ -34,18 +37,43 @@ def claude_code_config(**changes: Any) -> AgentConfig:
         "model": None,
         "max_turns": None,
         "max_budget_usd": None,
+        "checkpoints": True,  # for /rewind
     }
     return AgentConfig(**(defaults | changes))
 
 
+def _state_file() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+
+
 def is_trusted(folder: Path) -> bool:
     """Did the user accept this folder, or one above it, in Claude Code? Its hooks run as soon as a session starts."""
-    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
     try:
-        projects = json.loads(config.read_text())["projects"]
+        projects = json.loads(_state_file().read_text())["projects"]
         return any(projects.get(str(p), {}).get("hasTrustDialogAccepted") for p in (folder, *folder.parents))
     except (OSError, ValueError, KeyError, AttributeError):
         return False
+
+
+def trust(folder: Path) -> None:
+    """Save the answer where Claude Code keeps it. Without it, it ignores the permission rules of the project."""
+    file, lock = _state_file().resolve(), Path(f"{_state_file()}.lock")
+    for _ in range(50):  # Claude Code locks the file with a folder of this name
+        with contextlib.suppress(FileExistsError):
+            lock.mkdir()
+            break
+        time.sleep(0.1)
+    else:
+        raise LabError(f"{lock} is in use by Claude Code. Try again, or delete it if nothing is running")
+    try:
+        state = json.loads(file.read_text()) if file.exists() else {}
+        state.setdefault("projects", {}).setdefault(str(folder), {})["hasTrustDialogAccepted"] = True
+        new = file.with_name(f"{file.name}.tmp.{os.getpid()}")
+        new.touch(mode=0o600)
+        new.write_text(json.dumps(state, indent=2, ensure_ascii=False))
+        new.replace(file)
+    finally:
+        lock.rmdir()
 
 
 def always_label(updates: list[PermissionUpdate]) -> str:

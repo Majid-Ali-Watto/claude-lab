@@ -1,12 +1,19 @@
-"""Command line: `claude-lab --help`. Each command runs one topic of the lab."""
+"""Command line: `claude-lab --help`. Each command runs one topic of the lab.
+
+Anything else is for Claude Code and means what it means after `claude`: `claude-lab "fix the tests"`,
+`claude-lab -c`, `claude-lab -p "..."`, `claude-lab mcp list`, `claude-lab login`. Flags that the lab's chat does not
+know open Claude Code's own screen, as `claude-lab claude` always does.
+"""
 
 import argparse
 import asyncio
 import contextlib
+import difflib
 import json
 import logging
 import os
-import shutil
+import re
+import subprocess
 import sys
 import time
 import warnings
@@ -25,8 +32,8 @@ from claude_lab.common.models import DEFAULT_MAX_TOKENS, resolve_model
 from claude_lab.common.prompts import TRIAGE_PROMPT
 from claude_lab.common.safety import mask, redact, wrap_untrusted
 from claude_lab.common.usage import CallUsage, UsageLedger
-from claude_lab.config import Feature, env_path, get_settings
-from claude_lab.credentials import sync_awaitdecision_token, sync_token, upsert_env_var
+from claude_lab.config import ROOT, Feature, env_path, get_settings
+from claude_lab.credentials import default_credentials_path, sync_awaitdecision_token, sync_token, upsert_env_var
 from claude_lab.errors import BudgetExceededError, InputError, LabError
 from claude_lab.progress import Progress
 from claude_lab.ui import (
@@ -51,6 +58,8 @@ class Ticket(BaseModel):
 
 
 def cmd_info(_: argparse.Namespace) -> None:
+    from claude_lab.agent_sdk.engine import engine_version
+
     s = get_settings()
     show_table(
         "claude-lab",
@@ -59,13 +68,35 @@ def cmd_info(_: argparse.Namespace) -> None:
             ("Model", f"{resolve_model(s.lab_model)} (change: claude-lab model)"),
             ("Mode", f"{s.lab_mode}, {s.lab_mode.about} (change: claude-lab mode)"),
             ("Messages API", "mock (no ANTHROPIC_API_KEY)" if s.use_mock else "real, key " + mask(s.api_key)),
-            ("SDK token", mask(s.sdk_token) if s.sdk_token else "not set, using the login of the claude CLI"),
+            ("Claude login", _login_state(s.sdk_token)),
             ("Spending cap", f"${s.lab_max_cost_usd:.2f} for each command or chat"),
             ("Audit log", str(s.lab_audit_log or "off (set LAB_AUDIT_LOG)")),
             ("Settings file", str(env_path())),
-            ("claude CLI", shutil.which("claude") or "not found"),
+            ("Claude Code", f"{engine_version()}, inside the Agent SDK (change: claude-lab update)"),
         ],
     )
+
+
+def _login_state(reserve: str) -> str:
+    if default_credentials_path().exists():
+        return f"saved in {default_credentials_path()}"
+    return f"token {mask(reserve)} from the settings file" if reserve else "none (run: claude-lab login)"
+
+
+def cmd_update(_: argparse.Namespace) -> None:
+    """Claude Code comes with the Agent SDK, so a newer SDK brings a newer Claude Code."""
+    from claude_lab.agent_sdk.engine import engine_version
+
+    if not (ROOT / "uv.lock").is_file():
+        raise LabError(
+            "this is an installed package. Run: uv tool upgrade claude-lab --upgrade-package claude-agent-sdk"
+        )
+    before = engine_version()
+    env = {name: value for name, value in os.environ.items() if name != "VIRTUAL_ENV"}  # of another project
+    for command in (["uv", "lock", "--upgrade-package", "claude-agent-sdk"], ["uv", "sync"]):
+        if subprocess.run(command, cwd=ROOT, env=env, check=False).returncode:
+            raise LabError(f"`{' '.join(command)}` failed, see above")
+    print(f"Claude Code: {before} -> {engine_version()}")
 
 
 def _save_default(key: str, value: str) -> None:
@@ -391,9 +422,9 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
     """`sdk chat` and `sdk ask`: the prompt, tools, settings, login and permission questions of the `claude` command."""
     from claude_agent_sdk import CanUseToolShadowedWarning, HookMatcher
 
-    from claude_lab.agent_sdk.claude_code import PermissionPrompt, claude_code_config, is_trusted
+    from claude_lab.agent_sdk.claude_code import PermissionPrompt, claude_code_config, is_trusted, trust
     from claude_lab.agent_sdk.runner import AgentResult
-    from claude_lab.agent_sdk.sessions import Conversation
+    from claude_lab.agent_sdk.sessions import Conversation, fork_at
     from claude_lab.chat import sdk_chat
 
     warnings.simplefilter("ignore", CanUseToolShadowedWarning)  # Claude's questions come here in every mode
@@ -402,15 +433,18 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
     mode = a.permission_mode or (SAME_AS[a.mode] if a.mode else None)
     if not mode and settings.lab_mode is not Mode.ASK:  # "ask" leaves it to the settings of Claude Code
         mode = SAME_AS[settings.lab_mode]
+    session = _session_to_continue(a)
     config = claude_code_config(
-        model=resolve_model(model) if model else None,
+        model=_engine_model(model) if model else None,
         permission_mode=mode,
         effort=a.effort,
         max_turns=a.max_turns,
         max_budget_usd=a.max_cost,
-        resume=a.resume,
-        fork_session=a.fork,
-        continue_last=a.continue_last,
+        resume=fork_at(session) if session and a.fork else session,
+        allowed_tools=a.allowed_tools or [],
+        disallowed_tools=a.disallowed_tools or [],
+        add_dirs=[folder.expanduser().resolve() for folder in a.add_dir or []],
+        extra_args={name: value for name in ENGINE_FLAGS if (value := getattr(a, name.replace("-", "_")))},
         partial_messages=progress.live,
         hooks={"PostToolUse": [HookMatcher(matcher=None, hooks=[audit.record])]} if audit.path else None,
     )
@@ -429,7 +463,7 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
 
     async def chat(progress: Progress = progress, **screen: Any) -> None:
         nonlocal session_id
-        functions: dict[str, Any] = {"answer": show_answer} | screen
+        functions: dict[str, Any] = {"answer": show_answer, "first": a.text} | screen
         async with Conversation(config) as conversation:
             try:
                 await sdk_chat(conversation, progress, status=status, **functions)
@@ -439,14 +473,25 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
     async def on_screen(app: Any) -> None:
         config.partial_messages = True
         config.can_use_tool = PermissionPrompt(app.pick, app.write, app.show, app.progress.paused).decide
-        await chat(app.progress, out=app.out, answer=app.answer, pick=app.choose, reader=app.reader, run=app.run_lab)
+        await chat(
+            app.progress,
+            out=app.out,
+            answer=app.answer,
+            pick=app.choose,
+            reader=app.reader,
+            run=app.run_lab,
+            outside=app.outside,
+            give_back=app.give_back,
+        )
 
     if not is_trusted(Path.cwd()):  # without a terminal pick() is None: refused
-        question = (
-            "Do you trust this folder? Its settings can run commands. (Run `claude` here once to save the answer.)"
-        )
-        if not pick(question, [(False, "No, leave"), (True, "Yes, this time")], False):
-            raise LabError("nothing was started: the folder is not trusted. Run `claude` here once to trust it")
+        question = f"Do you trust {Path.cwd()}? Its settings can run commands."
+        answers = [("no", "No, leave"), ("yes", "Yes, and remember it"), ("once", "Yes, this time")]
+        answer = pick(question, answers, "no")
+        if answer == "yes":
+            trust(Path.cwd())
+        elif answer != "once":
+            raise LabError("nothing was started: the folder is not trusted. Run `claude-lab` here once to trust it")
     if a.action == "chat":
         try:
             if _full_screen(a):
@@ -459,11 +504,45 @@ def _like_claude_code(a: argparse.Namespace, audit: Any) -> None:
         finally:
             print(f"session total: ${status.cost:.4f}", file=sys.stderr)
             if session_id:
-                print(f"continue with: claude-lab sdk chat --resume {session_id}", file=sys.stderr)
+                print(f"continue with: claude-lab --resume {session_id}", file=sys.stderr)
         return
     with progress.working():
         result = asyncio.run(ask())
     show_answer(result.raise_for_error().text)
+
+
+# Flags of Claude Code that take one value and work in the lab's chat and on Claude Code's own screen.
+ENGINE_FLAGS = {
+    "agent": "the agent that leads the session",
+    "append-system-prompt": "more instructions for Claude",
+    "mcp-config": "a file or JSON with more MCP servers",
+    "name": "a name for the session",
+    "plugin-dir": "load a plugin from this folder",
+    "settings": "a file or JSON with more settings",
+}
+
+
+def _engine_model(name: str) -> str:
+    """Claude Code knows more names than the lab, such as opus[1m]; it refuses those that do not exist."""
+    try:
+        return resolve_model(name)
+    except LabError:
+        return name
+
+
+def _session_to_continue(a: argparse.Namespace) -> str | None:
+    from claude_lab.agent_sdk.sessions import recent_sessions
+    from claude_lab.chat import pick_session
+
+    if a.continue_last:
+        if not (newest := recent_sessions(str(Path.cwd()), 1)):
+            raise LabError("there is no session to continue in this folder")
+        return newest[0].session_id
+    if a.resume is None or re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", a.resume):
+        return a.resume
+    if not (found := pick_session(pick, search=a.resume)):
+        raise LabError("no session was chosen. `claude-lab sessions` lists those of this folder")
+    return found
 
 
 def _run_workflow(a: argparse.Namespace, config, free_tools, approvals: Approvals, progress: Progress) -> int:
@@ -628,11 +707,26 @@ def _add_choices(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mode", type=Mode, choices=list(Mode), help=f"{about} (default: see `claude-lab info`)")
 
 
+class _Once(argparse.Action):
+    """The Agent SDK passes such a flag once. Given twice, Claude Code's own screen takes it."""
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise _ForOwnScreen
+        setattr(namespace, self.dest, value)
+
+
+class _ForOwnScreen(Exception):
+    """Arguments of Claude Code that the lab's chat cannot follow."""
+
+
 MESSAGE_ACTIONS = ("ask", "stream", "extract", "tools", "cache", "web", "document", "search", "remember", "hosted")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="claude-lab", description=__doc__)
+    p = argparse.ArgumentParser(
+        prog="claude-lab", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--version", action="version", version=f"%(prog)s {version('claude-lab')}")
     p.add_argument("-v", "--verbose", action="store_true", help="log retries and other details to stderr")
     sub = p.add_subparsers(dest="command", required=True)
@@ -647,6 +741,8 @@ def build_parser() -> argparse.ArgumentParser:
     t = sub.add_parser("sync-awaitdecision-token", help="copy the AwaitDecision MCP token into .env")
     t.add_argument("--token-file", type=Path, help="default: ~/.local/share/awaitdecision-mcp/mcp-token")
     t.set_defaults(run=cmd_sync_awaitdecision_token)
+    u = sub.add_parser("update", aliases=["upgrade"], help="get the newest Claude Code (with its Agent SDK)")
+    u.set_defaults(run=cmd_update)
     m = sub.add_parser("messages", help="Messages API demos (LAB_FEATURE=messages_api)")
     m.add_argument("action", choices=[*MESSAGE_ACTIONS, "chat", "batch"])
     m.add_argument("text", nargs="?", default="", help="the message (not needed for chat and batch)")
@@ -660,19 +756,42 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("-q", "--quiet", action="store_true", help="hide progress lines")
     _add_choices(m)
     m.set_defaults(run=cmd_messages, feature=Feature.MESSAGES_API)
-    s = sub.add_parser("sdk", help="Agent SDK demos (LAB_FEATURE=sdk)")
+    s = sub.add_parser("sdk", help="Agent SDK demos (LAB_FEATURE=sdk)", allow_abbrev=False)
     s.add_argument("action", choices=["ask", "chat", "subagents", "decisions", "workflow"])
     s.add_argument("text", nargs="?", default="", help="the message (not needed for chat)")
     s.add_argument("-q", "--quiet", action="store_true", help="hide progress lines")
-    s.add_argument("--resume", metavar="ID", help="continue an earlier session (see: claude-lab sessions)")
-    s.add_argument("--fork", action="store_true", help="with --resume: continue in a copy")
+    s.add_argument(
+        "-r", "--resume", metavar="ID", nargs="?", const="", help="continue a session: its id, its name or a list"
+    )
+    s.add_argument("--fork", "--fork-session", action="store_true", help="with --resume or -c: continue in a copy")
     s.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="continue the newest session")
     s.add_argument(
         "--max-turns", type=_positive(int), help="agent steps for one message (chat, ask: no limit; else 20)"
     )
     s.add_argument(
-        "--permission-mode", choices=list(PERMISSION_MODES), help="chat and ask: a mode of Claude Code itself"
+        "--permission-mode",
+        type=lambda mode: "default" if mode == "manual" else mode,  # its name on Claude Code's own screen
+        choices=list(PERMISSION_MODES),
+        help="chat and ask: a mode of Claude Code itself",
     )
+    s.add_argument(
+        "--dangerously-skip-permissions",
+        dest="permission_mode",
+        action="store_const",
+        const="bypassPermissions",
+        help="ask nothing at all: only in a sandbox",
+    )
+    several: dict[str, Any] = {"nargs": "+", "action": "extend", "metavar": "X"}
+    s.add_argument(
+        "--allowed-tools", "--allowedTools", help="chat and ask: tools that need no yes, as 'Bash(git *)'", **several
+    )
+    s.add_argument(
+        "--disallowed-tools", "--disallowedTools", help="chat and ask: tools that Claude cannot use", **several
+    )
+    s.add_argument("--add-dir", type=Path, help="chat and ask: more folders Claude can work in", **several)
+    for name, about in ENGINE_FLAGS.items():
+        short = ["-n"] if name == "name" else []
+        s.add_argument(*short, f"--{name}", metavar="X", action=_Once, help=f"chat and ask: {about}")
     _add_choices(s)
     s.set_defaults(run=cmd_sdk, feature=Feature.SDK)
     e = sub.add_parser("evals", help="run the smoke evals against the active feature")
@@ -705,9 +824,44 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+LAB_COMMANDS = (
+    *("info", "model", "mode", "sync-token", "sync-awaitdecision-token", "update", "upgrade", "messages"),
+    *("sdk", "evals", "sessions", "traces", "proxy", "mcp-server"),
+)
+LAB_FLAGS = ("-h", "--help", "--version", "-v", "--verbose")
+
+
+def _for_claude_code(argv: list[str]) -> list[str]:
+    """Arguments written for `claude`, as a command of the lab. Does not return if Claude Code takes them itself."""
+    from claude_lab.agent_sdk.engine import SUBCOMMANDS, become_engine
+
+    first = argv[0]
+    if first == "claude":
+        become_engine(argv[1:])
+    if first in SUBCOMMANDS or {"-p", "--print"} & set(argv):
+        become_engine(argv)
+    if re.fullmatch("[a-z][a-z-]*", first) and (
+        close := difflib.get_close_matches(first, [*LAB_COMMANDS, *SUBCOMMANDS])
+    ):
+        build_parser().error(f'unknown command {first!r}. Did you mean {close[0]!r}? As a message: -- "{first}"')
+    if not is_tty():  # `claude` prints the answer then, without a chat
+        become_engine(argv)
+    end = argv.index("--") if "--" in argv else len(argv)
+    chat = ["sdk", "chat", *argv[end + 1 :], *argv[:end]]  # the message first: --add-dir would take it as a folder
+    try:
+        _, unknown = build_parser().parse_known_args(chat)
+    except _ForOwnScreen:
+        become_engine(argv)
+    if any(word.startswith("-") for word in unknown):
+        become_engine(argv)
+    return chat
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
+        if argv and argv[0] not in (*LAB_COMMANDS, *LAB_FLAGS):
+            argv = _for_claude_code(argv)
         get_settings()  # a bad value in .env fails here with a message, before the menu or any command
     except LabError as exc:
         print(redact(f"error: {exc}"), file=sys.stderr)
@@ -719,8 +873,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO if args.verbose else logging.ERROR, format="%(levelname)s %(message)s")
     if getattr(args, "action", "chat") not in ("chat", "batch") and not args.text:
         parser.error(f"'{args.action}' needs a message")
-    if getattr(args, "fork", False) and not args.resume:
-        parser.error("--fork needs --resume")
+    if getattr(args, "fork", False) and not (args.resume or args.continue_last):
+        parser.error("--fork needs --resume or --continue")
     if args.command == "sdk" and args.action == "workflow" and args.resume:
         parser.error("a workflow cannot be resumed")
     settings = get_settings()

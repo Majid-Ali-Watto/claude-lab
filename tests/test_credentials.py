@@ -29,7 +29,7 @@ def test_reads_token(tmp_path):
 
 
 def test_missing_file(tmp_path):
-    with pytest.raises(CredentialsError, match="claude login"):
+    with pytest.raises(CredentialsError, match="claude-lab login"):
         read_oauth_token(tmp_path / "none.json")
 
 

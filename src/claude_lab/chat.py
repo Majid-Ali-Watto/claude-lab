@@ -8,6 +8,7 @@ import contextlib
 import re
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ from claude_lab.messages_api.context import COMPACT_AT_TOKENS, compact
 from claude_lab.messages_api.multimodal import file_block
 from claude_lab.messages_api.tools import ToolRegistry, approve_with, run_tool_loop
 from claude_lab.progress import Progress
-from claude_lab.ui import EFFORT_OPTIONS, EFFORTS, MODE_OPTIONS, MODEL_OPTIONS, ChatStatus, Pick, make_reader
+from claude_lab.ui import EFFORT_OPTIONS, EFFORTS, MODE_OPTIONS, MODEL_OPTIONS, ChatStatus, Options, Pick, make_reader
 from claude_lab.ui import pick as pick_from_list
 
 PROMPT = "\u276f "  # a heavy right angle quote
@@ -33,10 +34,18 @@ SDK_COMMANDS = {
     "/model": "pick the model, or name it: /model opus",
     "/mode": "pick the permission mode, or name it: /mode plan (or Shift+Tab)",
     "/effort": "how much to think: /effort high, or pick from the list",
+    "/plan": "plan mode; /plan TASK starts on it at once",
+    "/btw": "a question on the side, also while Claude works: /btw QUESTION",
+    "/tasks": "background tasks: see and stop them",
+    "/add-dir": "let Claude work in one more folder: /add-dir ../other",
     "/resume": "continue an earlier session of this folder",
+    "/rewind": "take back a message and what came after it, the files too if you like (or Esc twice)",
+    "/claude": "this session on Claude Code's own screen; /claude /COMMAND runs one there",
     "/help": "this list",
     "/exit": "leave (or Ctrl-D)",
 }
+LIVE = ("/model", "/mode", "/effort", "/btw", "/tasks")  # these do not have to wait for the end of a turn
+SHOWN_EXCHANGES = 20  # of a continued session
 SDK_KEYS = "!command runs a shell command, @file adds a file, Esc stops Claude, Ctrl-D leaves."
 MAX_SHELL_CHARS = 30_000
 MESSAGES_COMMANDS = {
@@ -68,11 +77,15 @@ def _unknown_command(line: str) -> str | None:
     return f"unknown command {word}. Type /help for the list" if re.fullmatch(r"/[a-z-]*", word) else None
 
 
-def _choose_model(value: str, status: ChatStatus, pick: Pick, out: Callable[[str], None]) -> str | None:
+def _choose_model(
+    value: str, current: str, pick: Pick, out: Callable[[str], None], models: Options = MODEL_OPTIONS
+) -> str | None:
     """The model to switch to: the one named, else one picked from the list. None means keep the current one."""
+    if any(value == name for name, _ in models):
+        return value
     # a reported id can carry a date or "[1m]"; a model that is not listed gets its own row
-    current = re.sub(r"-\d{8}|\[\w+\]$", "", status.model)
-    options = MODEL_OPTIONS
+    current = re.sub(r"-\d{8}|\[\w+\]$", "", current)
+    options = models
     if all(model_id != current for model_id, _ in options):
         options = [(current, f"{current:<18} current"), *options]
     try:
@@ -81,7 +94,7 @@ def _choose_model(value: str, status: ChatStatus, pick: Pick, out: Callable[[str
         out(f"error: {exc}")
         return None
     if model is None:
-        out(f"model: {status.model} (not changed)")
+        out(f"model: {current} (not changed)")
     return model
 
 
@@ -141,12 +154,16 @@ def _ago(milliseconds: int) -> str:
     return f"{minutes // 60}h ago" if minutes < 48 * 60 else f"{minutes // (24 * 60)}d ago"
 
 
-def _pick_session(pick: Pick, current: str | None) -> Any:
+def pick_session(pick: Pick, current: str | None = None, search: str = "") -> Any:
+    """An earlier session of this folder, or the one that `search` names if it names only one."""
     from claude_lab.agent_sdk.sessions import recent_sessions
 
-    found = [s for s in recent_sessions(str(Path.cwd()), 20) if s.session_id != current]
-    rows = [(s.session_id, f"{_ago(s.last_modified):<8} {' '.join(s.summary.split())[:80]}") for s in found]
-    return pick("Session", rows, None) if found else None
+    found = [s for s in recent_sessions(str(Path.cwd()), 200 if search else 20) if s.session_id != current]
+    found = [s for s in found if search.lower() in s.summary.lower()]
+    if search and len(found) == 1:
+        return found[0].session_id
+    rows = [(s.session_id, f"{_ago(s.last_modified):<8} {' '.join(s.summary.split())[:80]}") for s in found[:20]]
+    return pick("Session", rows, None) if rows else None
 
 
 async def sdk_chat(
@@ -154,25 +171,36 @@ async def sdk_chat(
     progress: Progress,
     *,
     status: ChatStatus | None = None,
+    first: str = "",
     read: Callable[[str], str] | None = None,
     out: Callable[[str], None] = print,
     answer: Callable[[str], None] | None = None,
     pick: Pick = pick_from_list,
     reader: Reader = make_reader,
     run: Callable[[str, str, ChatStatus], None] = run_command,
+    outside: Callable[[Callable[[], Any]], Any] = lambda use_terminal: use_terminal(),
+    give_back: Callable[[str], None] | None = None,
 ) -> float:
     """A chat like the `claude` command. `conversation` is an open agent_sdk.sessions.Conversation.
 
-    Slash commands go to Claude Code, except the few that need a screen (SDK_COMMANDS). Returns the total cost.
+    Slash commands go to Claude Code: most over the SDK, those that need a screen (SCREENS) to its own one, which gets
+    the terminal through `outside`. `first` is a message to start with; `give_back` gets one that was taken back.
+    Returns the total cost.
     """
-    from claude_lab.agent_sdk.sessions import last_exchange
+    from claude_lab.agent_sdk import engine
+    from claude_lab.agent_sdk.options import claude_code_env
+    from claude_lab.agent_sdk.sessions import exchanges
+    from claude_lab.config import get_settings
 
     status = status or ChatStatus("agent")
     status.permission_mode = mode = conversation.permission_mode
-    commands = conversation.commands | ABOUT | SDK_COMMANDS
+    status.background = conversation.background
+    commands = dict(SDK_COMMANDS)
+    for more in (ABOUT, conversation.commands, engine.SCREENS):
+        commands |= {name: about for name, about in more.items() if name not in commands}
     read = read or reader(status, commands)
     answer = answer or out
-    shell_output = ""
+    shell_output = last_note = ""
 
     async def read_context() -> None:
         with contextlib.suppress(Exception):  # only for the status bar; a dead process shows with the next message
@@ -181,14 +209,16 @@ async def sdk_chat(
     reading_context = asyncio.create_task(read_context())  # takes a second or two: the user can type meanwhile
 
     def handle(event: Any) -> None:
-        nonlocal mode, reading_context
+        nonlocal mode, reading_context, last_note
         result = event.result
-        if result and result.text and not result.interrupted and not result.failed:
+        repeated = result and result.text.strip() == last_note  # a hook that stops a message sends its reason twice
+        if result and result.text and not result.interrupted and not result.failed and not repeated:
             with progress.paused():  # the spinner would take the text along to stderr
                 answer(result.text)
                 progress.agent_event(event)  # held until the answer is out: "done" goes below it
         else:
             progress.agent_event(event)
+        last_note = event.text if event.kind == "note" else last_note
         if event.kind == "start":
             status.model = event.text or status.model
         if event.mode:
@@ -197,58 +227,155 @@ async def sdk_chat(
             reading_context = asyncio.create_task(read_context())
             status.cost += result.cost_usd
             status.turns += bool(result.num_turns)
-            if not result.interrupted:
-                result.raise_for_error()  # a limit or API error is not an answer
+            if result.failed and not result.interrupted:  # a limit or API error is not an answer
+                try:
+                    result.raise_for_error()
+                except LabError as exc:
+                    out(f"error: {exc}")
 
     async def next_line() -> str | None:
         reading = asyncio.ensure_future(_read_line(read))
         async for event in conversation.between_turns(reading):
-            try:
-                handle(event)
-            except LabError as exc:
-                out(f"error: {exc}")
+            handle(event)
         return await reading
 
     async def set_mode(wanted: str) -> None:
         nonlocal mode
         try:
-            mode = await conversation.switch_mode(wanted)
+            mode = await conversation.switch_mode("default" if wanted == "manual" else wanted)
         except LabError as exc:
             out(f"error: {exc}")
         status.permission_mode = mode
 
-    async def change(command: str, value: str) -> None:
-        if command == "/mode":
-            options = [(name, f"{name:<18} {about}") for name, about in PERMISSION_MODES.items()]
-            if wanted := value or await asyncio.to_thread(pick, "Mode", options, mode):
-                await set_mode(wanted)
-            out(f"mode: {mode}")
-            return
+    async def switch_model(value: str) -> None:
         await reading_context  # the list starts on the model in use
-        model = await asyncio.to_thread(_choose_model, value, status, pick, out)
-        if model is None:
-            return
-        try:
+        known = {m["value"]: m.get("resolvedModel") or m["value"] for m in conversation.known_models}
+        rows = [(m["value"], f"{m['displayName']:<24} {m.get('description', '')}") for m in conversation.known_models]
+        current = next((v for v, full in known.items() if full == status.model and v != "default"), status.model)
+        if model := await asyncio.to_thread(_choose_model, value, current, pick, out, rows or MODEL_OPTIONS):
             await conversation.switch_model(model)
+            status.model = known.get(model, model)
+            out(f"model: {status.model}")
+
+    async def show_tasks() -> None:
+        rows = [(task_id, f"stop: {about}") for task_id, about in conversation.background.items()]
+        if not rows:
+            out("no background tasks")
+        elif task_id := await asyncio.to_thread(pick, "Background tasks", rows, None):
+            await conversation.stop_task(task_id)
+
+    async def change(command: str, value: str) -> None:
+        """One of LIVE."""
+        try:
+            match command:
+                case "/mode":
+                    options = [(name, f"{name:<18} {about}") for name, about in PERMISSION_MODES.items()]
+                    if wanted := value or await asyncio.to_thread(pick, "Mode", options, mode):
+                        await set_mode(wanted)
+                    out(f"mode: {mode}")
+                case "/model":
+                    await switch_model(value)
+                case "/effort":
+                    if effort := await asyncio.to_thread(_choose_effort, value, status, pick, out):
+                        await conversation.switch_effort(None if effort == "default" else effort)
+                        status.effort = None if effort == "default" else effort
+                        out(f"effort: {effort}")
+                case "/btw":
+                    out(f"btw, {value}\n{await conversation.aside(value)}" if value else "usage: /btw QUESTION")
+                case "/tasks":
+                    await show_tasks()
         except LabError as exc:
             out(f"error: {exc}")
-            return
-        status.model = model
-        out(f"model: {model}")
 
     status.change = change
 
-    def show_last_exchange() -> None:
-        question, last_answer = last_exchange(conversation.session_id)
-        if question:
-            out(f"{PROMPT}{question}")
-        if last_answer:
-            answer(last_answer)
+    def show_exchanges(found: list[Any]) -> None:
+        for exchange in found[-SHOWN_EXCHANGES:]:
+            out(f"{PROMPT}{exchange.question}")
+            if exchange.answer:
+                answer(exchange.answer)
 
-    if conversation.session_id:
-        show_last_exchange()
+    async def rewind() -> None:
+        nonlocal reading_context
+        past = exchanges(conversation.session_id)
+        rows = [(n, " ".join(e.question.split())[:90]) for n, e in reversed(list(enumerate(past)))]
+        number = await asyncio.to_thread(pick, "Go back to before", rows, None) if rows else None
+        if number is None:
+            out("nothing was taken back" if rows else "nothing to take back yet")
+            return
+        target = past[number]
+        files = await conversation.files_since(target.message_id)
+        what = "conversation"
+        if files:
+            options = [
+                ("both", f"Conversation and files: {', '.join(Path(f).name for f in files)}"),
+                ("conversation", "Only the conversation"),
+                ("files", "Only the files"),
+            ]
+            what = await asyncio.to_thread(pick, "Take back what?", options, "both")
+        with progress.working(label="going back…"):
+            if what in ("both", "files"):
+                await conversation.rewind_files(target.message_id)
+            if what in ("both", "conversation"):
+                await conversation.rewind(target.message_id)
+        if what in ("both", "conversation"):
+            progress.fresh()
+            show_exchanges(past[:number])
+            (give_back or out)(target.question)
+            reading_context = asyncio.create_task(read_context())
+        back = {"both": "the conversation and the files are", "files": "the files are", "conversation": "the chat is"}
+        out(f"{back[what]} back to before: {rows[-1 - number][1]}" if what else "nothing was taken back")
+
+    async def continue_with(switch: Any) -> None:
+        """Another process takes over, maybe with another session."""
+        nonlocal mode, reading_context
+        before = exchanges(conversation.session_id)
+        await switch
+        status.permission_mode = mode = conversation.permission_mode
+        status.background = conversation.background
+        if (now := exchanges(conversation.session_id)) != before:
+            progress.fresh()
+            show_exchanges(now)
+        reading_context = asyncio.create_task(read_context())  # it may have used another model
+
+    async def may_close() -> bool:
+        """Background tasks belong to the process, so they end with it."""
+        if not (running := conversation.background):
+            return True
+        title = f"This stops what runs in the background: {'; '.join(running.values())}"
+        return bool(await asyncio.to_thread(pick, title, [(False, "No, stay here"), (True, "Yes, stop it")], False))
+
+    def own_screen(command: str) -> Callable[[Any], tuple[str | None, Path]]:
+        def use(config: Any) -> tuple[str | None, Path]:
+            left = outside(lambda: engine.open_screen(command, config, claude_code_env(get_settings())))
+            return left.session_id, left.folder
+
+        return use
+
+    async def reported(request: Any) -> None:
+        try:
+            await request
+        except LabError as exc:
+            out(f"error: {exc}")
+
+    async def talk(text: str) -> None:
+        with progress.working(on_stop=lambda: asyncio.ensure_future(conversation.interrupt())):
+            status.steer = lambda more: reported(conversation.steer(more))
+            status.to_background = lambda: reported(conversation.to_background())
+            try:
+                async for event in conversation.stream(text):
+                    handle(event)
+            except LabError as exc:  # one failed turn must not end the chat
+                out(f"error: {exc}")
+            finally:
+                status.steer = status.to_background = None
+
+    show_exchanges(exchanges(conversation.session_id))
     out(f"/help lists the commands. {SDK_KEYS}")
-    while (line := await next_line()) is not None:
+    if first:
+        out(f"{PROMPT}{first}")
+    while (line := first or await next_line()) is not None:
+        first = ""
         if not line:
             continue
         if line in ("/exit", "/quit", "exit", "quit"):
@@ -258,56 +385,65 @@ async def sdk_chat(
         commands.update({name: about for name, about in conversation.commands.items() if name not in commands})
         command, _, value = line.partition(" ")
         value = value.strip()
+        needs_screen = command in engine.SCREENS and (
+            command not in conversation.commands or (command in engine.ONLY_BARE and not value)
+        )
         if command == "/help":
             own = SDK_COMMANDS | ABOUT
             rest = {name: " ".join(commands[name].split())[:90] for name in sorted(commands.keys() - own.keys())}
             out(f"{_help(own)}\n\nFrom Claude Code:\n{_help(rest)}\n\n{SDK_KEYS}")
             out("Shift+Tab changes the mode, Alt+Enter starts a new line.")
-        elif command in ("/mode", "/model"):
+        elif command in LIVE:
             await change(command, value)
-        elif command == "/effort":
-            effort = await asyncio.to_thread(_choose_effort, value, status, pick, out)
-            if effort:
-                try:
-                    await conversation.switch_effort(None if effort == "default" else effort, mode)
-                except LabError as exc:
-                    out(f"error: {exc}")
-                    return status.cost  # as with /resume: the old process is gone
-                status.effort = None if effort == "default" else effort
-                reading_context = asyncio.create_task(read_context())  # the first reading may have been cut off
-                out(f"effort: {effort}")
-        elif command == "/resume":
-            session = value or await asyncio.to_thread(_pick_session, pick, conversation.session_id)
-            if session:
-                try:
-                    await conversation.switch_session(session)
-                except LabError as exc:
-                    out(f"error: {exc}")
-                    return status.cost  # the old session is closed, and there is no new one
-                status.permission_mode = mode = conversation.permission_mode
-                progress.fresh()
-                out(f"session: {session}")
-                show_last_exchange()
-                reading_context = asyncio.create_task(read_context())  # it may have used another model
+        elif command == "/plan":
+            await set_mode("plan")
+            if value:
+                await talk(value)
+            else:
+                out(f"mode: {mode}")
+        elif command == "/add-dir":
+            folder = Path(value).expanduser().resolve()
+            if not value or not folder.is_dir():
+                out(f"error: {value or 'nothing'} is not a folder. Usage: /add-dir FOLDER")
+                continue
+            try:
+                await conversation.add_folder(folder)
+                out(f"Claude can work in {folder} too, for this session")
+            except LabError as exc:
+                out(f"error: {exc}")
+        elif command == "/rewind":
+            await reported(rewind())
+        elif command in ("/resume", "/claude") or needs_screen:
+            if command == "/resume":
+                session = value or await asyncio.to_thread(pick_session, pick, conversation.session_id)
+                switch = partial(conversation.switch_session, session) if session else None
+            else:
+                switch = partial(conversation.hand_over, mode, own_screen(value if command == "/claude" else line))
+            if not switch or not await may_close():
+                continue
+            try:
+                await continue_with(switch())
+            except LabError as exc:
+                out(f"error: {exc}")
+                return status.cost  # the old process is gone, and there is no new one
+            if command in engine.MOVES_AWAY:
+                break
+            out(f"session: {conversation.session_id}" if command == "/resume" else "back in the lab")
         elif command in COMMANDS:
             run(command, value, status)
         elif line.startswith("!") and line[1:].strip():
             shell_output += await _run_shell(line[1:].strip(), progress, out)
         elif re.fullmatch(r"/[\w:.-]*", command) and command not in {name.split()[0] for name in commands}:
-            out(f"unknown command {command}. Type /help for the list")
+            out(
+                f"unknown command {command}. Type /help for the list, or /claude {line} to try Claude Code's own screen"
+            )
         else:
             if not line.startswith("/"):  # a command must stay the first thing in its message
                 line, shell_output = shell_output + line, ""
             if line == "/clear":
                 progress.fresh()
                 out("new chat started")
-            with progress.working(on_stop=lambda: asyncio.ensure_future(conversation.interrupt())):
-                events = conversation.stream(line)
-                try:
-                    async for event in events:
-                        handle(event)
-                except LabError as exc:  # one failed turn must not end the chat
-                    out(f"error: {exc}")
+            await talk(line)
     return status.cost
 
 
@@ -374,7 +510,7 @@ def messages_chat(
         elif command == "/compact":
             shorten()
         elif command == "/model":
-            if chosen := _choose_model(value, status, pick, out):
+            if chosen := _choose_model(value, status.model, pick, out):
                 status.model = chosen
                 out(f"model: {chosen}")
         elif command == "/effort":

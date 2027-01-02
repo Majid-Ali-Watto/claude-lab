@@ -11,7 +11,7 @@ MSG = env LAB_FEATURE=messages_api $(LAB)
 need_q = @test -n "$$Q" || { echo 'Missing message. Use: make $@ Q="your message"'; exit 2; }
 
 .DEFAULT_GOAL := help
-.PHONY: menu help install lint format test check build info model mode sync-token sync-awaitdecision-token \
+.PHONY: menu help install link update lint format test check build info model mode sync-token sync-awaitdecision-token \
         sdk-ask sdk-chat sdk-subagents sdk-decisions sdk-workflow sessions mcp-server mcp-server-http \
         messages-ask messages-chat messages-stream messages-extract messages-tools messages-cache \
         messages-web messages-document messages-batch messages-search messages-remember messages-hosted \
@@ -26,6 +26,17 @@ menu: ## open the interactive prompt (also: claude-lab with no arguments)
 # ---- setup and checks
 install: ## install dependencies
 	uv sync
+
+ENGINE = $(firstword $(wildcard $(CURDIR)/.venv/lib/python3*/site-packages/claude_agent_sdk/_bundled/claude))
+
+link: ## `claude-lab` in every folder; also `claude`, for other tools, if Claude Code is not installed
+	mkdir -p ~/.local/bin
+	ln -sfn $(CURDIR)/.venv/bin/claude-lab ~/.local/bin/claude-lab
+	@command -v claude >/dev/null || ln -sfn $(ENGINE) ~/.local/bin/claude
+	@ls -l ~/.local/bin/claude-lab ~/.local/bin/claude
+
+update: ## the newest Claude Code, with its Agent SDK
+	$(LAB) update
 
 lint: ## ruff (rules and formatting) and mypy
 	uv run ruff check src tests
@@ -79,7 +90,7 @@ sdk-workflow: ## plan, your approval, execute, review:  Q="goal"
 	$(need_q)
 	$(SDK) sdk workflow "$$Q"
 
-sessions: ## agent sessions of this folder (continue with: claude-lab sdk chat --resume ID)
+sessions: ## agent sessions of this folder (continue with: claude-lab --resume ID)
 	$(LAB) sessions
 
 mcp-server: ## serve the lab's tools over MCP (stdio), for an MCP client to start

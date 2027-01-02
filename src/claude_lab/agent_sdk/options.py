@@ -4,10 +4,9 @@ Defaults that matter:
   permission_mode "dontAsk"  anything not in allowed_tools is denied, with no prompt (headless-safe)
   isolation                  user settings and user-registered MCP servers are not loaded
   max_turns / max_budget_usd a runaway agent stops by itself
-  auth                       the subscription token is passed, the API key is blanked
+  auth                       the login of Claude Code is used, the API key is blanked
 """
 
-import shutil
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,28 +47,37 @@ class AgentConfig:
     fork_session: bool = False
     checkpoints: bool = False  # lets a Conversation rewind files
     partial_messages: bool = False  # "delta" events: the text while it is being written
-    like_claude_code: bool = False  # the user's own login, MCP servers and `claude` program: see claude_code.py
+    like_claude_code: bool = False  # the user's own MCP servers, and background tasks: see claude_code.py
+    add_dirs: list[str | Path] = field(default_factory=list)
+    extra_args: dict[str, str | None] = field(default_factory=dict)  # more flags of Claude Code, without the --
 
 
-def sdk_env(settings: Settings, mcp_servers: Collection[str] = ()) -> dict[str, str]:
-    """Environment for the Claude Code process.
-
-    ANTHROPIC_API_KEY is blanked on purpose: if it were set, Claude Code would bill the API
-    account instead of using the subscription. A server's token is passed only when that server is used.
-    """
-    # Subagents would otherwise run in the background: the turn ends first and a chat loses their answer.
-    env = {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
-    if settings.sdk_token:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = settings.sdk_token
-    if AWAITDECISION in mcp_servers and settings.awaitdecision_token:
-        env[AWAITDECISION_VAR] = settings.awaitdecision_token.get_secret_value()
-    return env
+# The engine comes with the SDK. Updating itself would install a separate Claude Code; plugins may still update.
+KEEP_VERSION = {"DISABLE_AUTOUPDATER": "1", "FORCE_AUTOUPDATE_PLUGINS": "1"}
 
 
 def claude_code_env(settings: Settings) -> dict[str, str]:
-    """Claude Code's own login, which it renews by itself. The copy in .env expires, so it is only the reserve."""
+    """Environment for the Claude Code process.
+
+    ANTHROPIC_API_KEY is blanked on purpose: if it were set, Claude Code would bill the API
+    account instead of using the subscription. Claude Code renews its own login; the copy of the
+    token in .env expires, so it is only the reserve.
+    """
     has_login = default_credentials_path().exists()
-    return {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "" if has_login else settings.sdk_token}
+    return {
+        "ANTHROPIC_API_KEY": "",
+        "CLAUDE_CODE_OAUTH_TOKEN": "" if has_login else settings.sdk_token,
+        **KEEP_VERSION,
+    }
+
+
+def sdk_env(settings: Settings, mcp_servers: Collection[str] = ()) -> dict[str, str]:
+    """For the isolated runs. A server's token is passed only when that server is used."""
+    # Subagents would otherwise run in the background: the turn ends first and a chat loses their answer.
+    env = claude_code_env(settings) | {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+    if AWAITDECISION in mcp_servers and settings.awaitdecision_token:
+        env[AWAITDECISION_VAR] = settings.awaitdecision_token.get_secret_value()
+    return env
 
 
 def build_options(config: AgentConfig, settings: Settings | None = None) -> ClaudeAgentOptions:
@@ -89,7 +97,6 @@ def build_options(config: AgentConfig, settings: Settings | None = None) -> Clau
         mcp_servers=config.mcp_servers,
         # only the servers in this config, not the ones registered in ~/.claude.json
         strict_mcp_config=not config.like_claude_code,
-        cli_path=shutil.which("claude") if config.like_claude_code else None,  # None: the one inside the SDK
         hooks=config.hooks,  # type: ignore[arg-type]
         can_use_tool=config.can_use_tool,
         output_format=config.output_format,
@@ -101,5 +108,7 @@ def build_options(config: AgentConfig, settings: Settings | None = None) -> Clau
         fork_session=config.fork_session,
         enable_file_checkpointing=config.checkpoints,
         include_partial_messages=config.partial_messages,
+        add_dirs=config.add_dirs,
+        extra_args=config.extra_args,
         env=claude_code_env(settings) if config.like_claude_code else sdk_env(settings, config.mcp_servers),
     )

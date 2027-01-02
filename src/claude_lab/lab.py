@@ -1,14 +1,12 @@
 """The lab's demos as slash commands inside a chat."""
 
 import os
-import signal
-import subprocess
 import sys
 from typing import NamedTuple
 
 from claude_lab.approvals import SAME_AS
 from claude_lab.config import Feature
-from claude_lab.ui import ChatStatus
+from claude_lab.ui import ChatStatus, run_in_terminal
 
 
 class Command(NamedTuple):
@@ -63,10 +61,4 @@ def run_command(name: str, text: str, status: ChatStatus) -> None:
         print(f"usage: {name} {command.takes}")
         return
     env = os.environ | ({"LAB_FEATURE": command.feature.value} if command.feature else {})
-    # A handler, not SIG_IGN: the child would inherit "ignore".
-    previous = signal.signal(signal.SIGINT, lambda *_: None)
-    try:
-        argv = [sys.executable, "-P", "-m", "claude_lab", *command_line(name, text, status)]
-        subprocess.run(argv, env=env, check=False)
-    finally:
-        signal.signal(signal.SIGINT, previous)
+    run_in_terminal([sys.executable, "-P", "-m", "claude_lab", *command_line(name, text, status)], env)

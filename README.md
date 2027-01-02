@@ -5,7 +5,7 @@ A small lab for the two ways to build on Claude from code, with tests that run o
 | Module | What it is | Needs |
 |---|---|---|
 | `messages_api` | The raw Messages API (`anthropic` SDK): requests, tools, structured output, caching, batches | `ANTHROPIC_API_KEY`, or nothing (a built-in mock is used) |
-| `agent_sdk` | The Claude Agent SDK: an agent loop with built-in tools, subagents, hooks, sessions | A Claude subscription login (`CLAUDE_CODE_OAUTH_TOKEN`) |
+| `agent_sdk` | The Claude Agent SDK: an agent loop with built-in tools, subagents, hooks, sessions. Its chat can replace the `claude` command | A Claude subscription login (`claude-lab login`) |
 
 Only one is active at a time, chosen by `LAB_FEATURE` in `.env`.
 
@@ -14,7 +14,8 @@ Only one is active at a time, chosen by `LAB_FEATURE` in `.env`.
 ```bash
 make install
 cp .env.example .env          # then edit LAB_FEATURE
-make sync-token               # copies your Claude login token into .env (for the SDK)
+make link                     # `claude-lab` works in every folder
+claude-lab login              # only if you never signed in to Claude Code here
 make sync-awaitdecision-token # copies the AwaitDecision token into .env (only for `sdk decisions`)
 make check                    # ruff, mypy and the offline tests
 uv run claude-lab info        # shows what is active
@@ -28,11 +29,11 @@ uv run claude-lab info        # shows what is active
 | `LAB_AUDIT_LOG` | Optional file that records every tool an agent used, as JSON lines with secrets removed. |
 | `LAB_MCP_TOKEN`, `LAB_PROXY_TOKEN` | Optional tokens that clients of `mcp-server --http` and `proxy` must send. Make one with `openssl rand -hex 32`. |
 | `ANTHROPIC_API_KEY` | Pay-as-you-go API key. Empty means the Messages API uses the mock. |
-| `CLAUDE_CODE_OAUTH_TOKEN` | Subscription token for the SDK (`sdk chat` and `sdk ask` prefer the login of the `claude` CLI). Empty means the login of the `claude` CLI is used. `make sync-token` reads it from `~/.claude/.credentials.json`. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Subscription token for the SDK, used only when there is no login (`claude-lab login`) on this computer. |
 
 Settings come from environment variables, then from one `.env`: the file named by `LAB_ENV_FILE`, else the one in this repository, else (installed as a package) `~/.config/claude-lab/.env`. A `.env` in the folder you happen to be in is ignored on purpose.
 
-Notes on the token: it expires after a few hours; run any `claude` command, then `make sync-token` again. For a long-lived one use `claude setup-token` and paste it. `.env` is git-ignored and set to owner-only (600). The SDK run blanks `ANTHROPIC_API_KEY` so it never bills the API account by accident.
+The login renews itself. For a computer without one, `claude-lab setup-token` makes a long-lived token to paste into `.env`; `make sync-token` copies the current one, which expires after a few hours. `.env` is git-ignored and set to owner-only (600). The SDK run blanks `ANTHROPIC_API_KEY` so it never bills the API account by accident.
 
 ## Try it
 
@@ -62,7 +63,7 @@ make sdk-chat                            # like `claude`, in the current folder
 make sdk-subagents Q="Find where retries are handled and review it"
 make sdk-decisions Q="Search open questions about authentication"
 make sdk-workflow Q="Add a docstring to cli.py"  # plan, your approval, execute, review
-make sessions                            # then: claude-lab sdk chat --resume ID
+make sessions                            # then: claude-lab --resume ID
 make evals-sdk
 ```
 
@@ -90,25 +91,59 @@ A question can be answered with yes, yes for the rest of the session, or no (Esc
 In a terminal the chats fill the screen, laid out like [Claude Dock](https://github.com/majid-ali-watto/claude-dock):
 
 - Tool calls are one line each: click one, or press Ctrl+O for all, to see the command, the edit or the output. Under each answer are its tokens, time and cost; click that line to copy the answer.
-- Click the mode, model or effort below the message box to change it. `/` and `@` open a menu, Up brings back earlier messages, and Shift+Enter, Alt+Enter or Ctrl+J starts a new line.
-- You can type while Claude works: the message waits its turn. Esc stops the turn and puts waiting messages back in the box (`messages chat` stops at its next step). Ctrl+D leaves.
+- Click the mode, model or effort below the message box to change it. `/` and `@` open a menu, Up brings back earlier messages, and Shift+Enter, Alt+Enter, Ctrl+J or `\` and Enter starts a new line.
+- You can type while Claude works. What has to wait for the end of the turn is listed above the box, and Esc puts it back there (`messages chat` stops at its next step). Ctrl+D leaves.
 - `--plain` keeps the line-by-line chat, which `-q`, `-v` and `TERM=dumb` use too. Piped or redirected, the output is plain text; `NO_COLOR=1` turns colors off.
 
 Both modules print live progress (turns, tool calls, retries, tokens, cost) to stderr and only the answer to stdout. Use `-q` to hide progress. `@file` attaches a file to a message, and in the full-screen chat `+ File` picks one or several from any folder. In `messages chat` the demo tools are available and a failed turn does not end the chat.
 
 Long Messages API chats replace their older turns with a summary by themselves (or with `/compact`). `--effort low` to `max` sets how much the model thinks, and `claude-lab -v ...` logs retries.
 
-### `sdk chat` and `sdk ask` work like Claude Code
+### Instead of Claude Code
 
-They use the system prompt, tools, settings, CLAUDE.md, hooks, skills, plugins, MCP servers and login of your `claude` command, and its sessions: `claude --resume` shows them too. `sdk ask` without a terminal behaves like `claude -p`, but both refuse a folder you haven't trusted (run `claude` there once).
+The Agent SDK has the whole Claude Code program inside, and the lab uses only that copy. So you can uninstall Claude Code and type `claude-lab` where you typed `claude` (with `LAB_FEATURE=sdk`):
 
-- Permissions, "don't ask again", questions from Claude and plans are asked on the terminal. The rules are those of Claude Code: the lab adds no blocks of its own here.
-- `/` commands go to Claude Code (`/compact`, `/clear`, `/context`, your own). `/model`, `/mode`, `/effort` and `/resume` are the lab's. `!command` runs a shell command, `@file` adds a file, Esc stops a turn, Shift+Tab changes the mode, and background tasks report when they end.
-- The answer appears while it is written, and `/resume` and `--resume ID` show the last question and answer of that session.
-- There is no spending cap or turn limit unless you pass `--max-cost` or `--max-turns`. `LAB_MODEL` and `LAB_MODE` count if you set them; `--permission-mode` takes the names of Claude Code.
-- Different: the look of the screen, no pasted images, and no commands that need their own screen, such as `/theme` or `/login`.
+```bash
+claude-lab                              # chat in this folder
+claude-lab "fix the failing tests"      # the same, with a first message
+claude-lab -c                           # the newest session; -r picks one, -r ID or -r NAME takes that one
+claude-lab -p "..." --output-format json
+claude-lab mcp add ...                  # also plugin, auth, agents, doctor, login, ...
+claude-lab update                       # the newest Claude Code, with its SDK
+claude-lab claude                       # Claude Code's own screen
+```
 
-The other `sdk` commands stay isolated from your settings, with the lab's own rules and caps.
+It uses the same login, settings, CLAUDE.md, hooks, skills, plugins, MCP servers, permission rules and sessions, all from `~/.claude` and `~/.claude.json`. To switch:
+
+1. `rm ~/.local/bin/claude && rm -r ~/.local/share/claude`. **Keep `~/.claude` and `~/.claude.json`.**
+2. `make link`. Other programs that start `claude` need the second link it makes, to the copy inside the SDK. Don't start that one by hand: on its own screen it updates itself, which installs Claude Code again.
+
+In the chat:
+
+- Permissions, "don't ask again", questions from Claude and plans are asked on the terminal. The rules are those of Claude Code: the lab adds no blocks of its own here. There is no spending cap or turn limit unless you pass `--max-cost` or `--max-turns`.
+- `/` commands go to Claude Code. Those that need its own screen, such as `/permissions`, `/plugin`, `/login` or `/theme`, open it on the same session; `/exit` or Ctrl+D twice comes back. `/claude` opens it without a command, and so do flags that the lab's chat does not know.
+- A message typed while Claude works reaches the running turn. `/btw` asks something on the side, `/tasks` lists background tasks, `/rewind` takes back messages and file changes.
+- `!command` runs a shell command and `@file` adds a file or picture.
+- `LAB_MODEL` and `LAB_MODE` count if you set them. `--permission-mode` takes the names of Claude Code.
+
+| Key | |
+|---|---|
+| Esc, Esc Esc | stop the turn; empty the box, or `/rewind` |
+| Shift+Tab, Alt+P | permission mode, model |
+| Ctrl+B | the running command goes on in the background |
+| Ctrl+R | search earlier messages for the typed text |
+| Ctrl+S, Ctrl+G | put the text aside or bring it back; write it in `$EDITOR` |
+| Ctrl+V | paste a picture (needs `wl-clipboard` or `xclip`) |
+| Ctrl+O, Ctrl+Z, Ctrl+L | open all steps, suspend, redraw |
+
+Different from `claude`:
+
+- It starts by asking before edits and commands, where `claude` starts in auto mode. For the same, put `{"permissions": {"defaultMode": "auto"}}` into `~/.claude/settings.json`, or press Shift+Tab.
+- Vim keys, your own key bindings, the status line, themes, voice and suggested prompts exist only on Claude Code's own screen.
+- Going back in the conversation: use `/rewind` in the lab. Done on the other screen, it is lost if you leave before the next message.
+- `/btw`, Ctrl+B, `/rewind`, `/effort` and `/add-dir` use requests that the Python SDK has no public method for. After `claude-lab update`, try them once.
+
+`sdk ask` without a terminal behaves like `claude -p`, but refuses a folder you haven't trusted. The other `sdk` commands stay isolated from your settings, with the lab's own rules and caps.
 
 ### Compare two prompt versions or models
 
@@ -162,7 +197,7 @@ src/claude_lab/
   messages_api/  client + mock, basic, streaming, structured, tools, caching,
                  context, multimodal, server_tools, batches, resilience,
                  retrieval, memory, hosted (Managed Agents), key_proxy
-  agent_sdk/     options, claude_code (work like `claude`), runner, tools, subagents, hooks, permissions, policy,
+  agent_sdk/     options, claude_code (work like `claude`), engine (Claude Code itself), runner, tools, subagents, hooks, permissions, policy,
                  sessions, mcp_servers, stdio_server, http_server, structured, workflows
   evals/         graders, runner, adapters (score either module), calibration, diagnosis, datasets/
 .claude/         CLAUDE.md, settings, guard hook, rules, agent, skill and command for Claude Code

@@ -8,8 +8,10 @@ Those can be called from any thread; the ones that wait for the user must not be
 import contextlib
 import os
 import queue
+import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -33,7 +35,7 @@ from textual.widgets.option_list import Option
 
 from claude_lab.agent_sdk.runner import AgentEvent, AgentResult
 from claude_lab.approvals import PERMISSION_MODES, Answer
-from claude_lab.chat import PROMPT
+from claude_lab.chat import LIVE, PROMPT
 from claude_lab.common.safety import redact
 from claude_lab.lab import COMMANDS, run_command
 from claude_lab.messages_api.events import LoopEvent
@@ -46,12 +48,14 @@ from claude_lab.ui import (
     history_file,
     preview,
     printable,
+    run_in_terminal,
 )
 
 GREEN, RED, GREY = "#4caf7d", "#e06c75", "#8a8a90"
 SHOWN_ITEMS = 120  # every widget on the screen makes each redraw slower
 ANSWER_DELAY = 0.4  # seconds in which a new question takes no answer: those keys were meant for the message box
-SETTINGS = ("/model", "/mode", "/effort", "/resume")  # controls, not messages: not echoed
+SETTINGS = (*LIVE, "/resume", "/rewind", "/claude")  # controls, not messages: not echoed
+ESC_TWICE = 0.6  # seconds
 PLACEHOLDER = "Ask Claude anything…  / for commands, @ for files"
 
 
@@ -78,6 +82,18 @@ class Chip(Static):
 
     def on_click(self) -> None:
         self.app.submit(self.command)  # type: ignore[attr-defined]
+
+
+def clipboard_image() -> Path | None:
+    """The picture on the clipboard, saved as a file: Claude Code reads an @file that is an image."""
+    for command in (["wl-paste", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+        if shutil.which(command[0]):
+            data = subprocess.run(command, capture_output=True, check=False).stdout
+            if data.startswith(b"\x89PNG"):
+                folder = Path(tempfile.mkdtemp(prefix="claude-lab-image-"))  # only for the owner
+                (folder / "pasted.png").write_bytes(data)
+                return folder / "pasted.png"
+    return None
 
 
 class SendButton(Static):
@@ -173,11 +189,11 @@ class Footnote(Static):
 
     def __init__(self, text: str, answer: str):
         super().__init__(Text(f"{text}   ⧉ copy" if answer else text))
-        self._answer = answer
+        self.answer = answer
 
     def on_click(self) -> None:
-        if self._answer:
-            self.app.copy_to_clipboard(self._answer)
+        if self.answer:
+            self.app.copy_to_clipboard(self.answer)
 
 
 class Question(Vertical):
@@ -355,6 +371,12 @@ class Composer(TextArea):
         Binding("up", "previous", show=False),
         Binding("down", "next", show=False),
         Binding("ctrl+d", "leave_or_delete", show=False),
+        Binding("ctrl+g", "edit_outside", show=False),
+        Binding("ctrl+r", "search", show=False),
+        Binding("ctrl+s", "stash", show=False),
+        Binding("ctrl+v", "paste_image", show=False),
+        Binding("ctrl+underscore", "undo", show=False),
+        Binding("ctrl+z", "app.suspend_process", show=False),
     ]
 
     def __init__(self) -> None:
@@ -364,6 +386,8 @@ class Composer(TextArea):
         self._moved = False  # the user went through the menu, so its choice counts
         self._history: list[str] | None = None  # newest first
         self._at = -1
+        self._searched = ""  # what Ctrl+R looks for
+        self._stash = ""
 
     @property
     def menu(self) -> OptionList:
@@ -416,6 +440,9 @@ class Composer(TextArea):
         known = self.completer.commands if self.completer else {}
         if event.key in ("shift+enter", "alt+enter", "ctrl+j"):
             self.insert("\n")
+        elif event.key == "enter" and self._before_cursor().endswith("\\"):
+            self.action_delete_left()
+            self.insert("\n")
         elif event.key == "enter":
             typed = self._before_cursor()
             half_typed = typed.startswith("@") or " @" in typed or (" " not in typed and typed not in known)
@@ -442,11 +469,55 @@ class Composer(TextArea):
             self._moved = True
         return bool(self._found)
 
-    def _recall(self, step: int) -> None:
+    def _earlier(self) -> list[str]:
         if self._history is None:
             self._history = list(FileHistory(str(history_file())).load_history_strings())
-        self._at = max(-1, min(self._at + step, len(self._history) - 1))
-        self.set_text(self._history[self._at] if self._at >= 0 else "")
+        return self._history
+
+    def _recall(self, step: int) -> None:
+        self._at = max(-1, min(self._at + step, len(self._earlier()) - 1))
+        self.set_text(self._earlier()[self._at] if self._at >= 0 else "")
+
+    def action_search(self) -> None:
+        """The newest earlier message with the typed text in it; again for the one before."""
+        if self._at < 0:
+            self._searched = self.text
+        found = (n for n, line in enumerate(self._earlier()) if n > self._at and self._searched in line)
+        if (at := next(found, None)) is None:
+            self.app.notify(f"No earlier message with {self._searched!r}")
+            return
+        self._at = at
+        self.set_text(self._earlier()[at])
+
+    def action_stash(self) -> None:
+        """Put the text aside, or bring it back into an empty box."""
+        if self.text or self._stash:
+            kept, self._stash = self._stash, self.text
+            self.set_text(kept)
+            self.app.notify("Put aside. Ctrl+S brings it back" if self._stash else "Brought back")
+
+    def action_edit_outside(self) -> None:
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+        with tempfile.NamedTemporaryFile("w+", suffix=".md", prefix="claude-lab-") as file:
+            file.write(self.text)
+            file.flush()
+            with self.app.suspend():
+                run_in_terminal([*shlex.split(editor), file.name], os.environ)
+            self.set_text(Path(file.name).read_text().rstrip("\n"))  # by name: many editors replace the file
+
+    def attach(self, name: str) -> None:
+        """Name a file in the message. Only an @ at the start of a word counts."""
+        before = self._before_cursor()
+        space = " " if before and not before[-1].isspace() else ""
+        self.insert(f'{space}@"{name}" ' if " " in name else f"{space}@{name} ")
+
+    def action_paste_image(self) -> None:
+        if image := clipboard_image():
+            self.attach(str(image))
+        elif not shutil.which("wl-paste") and not shutil.which("xclip"):
+            self.app.notify("Pasting an image needs wl-clipboard (or xclip). Ctrl+Shift+V pastes text")
+        else:
+            self.action_paste()
 
     def remember(self, text: str) -> None:
         FileHistory(str(history_file())).store_string(text)
@@ -517,9 +588,12 @@ class ChatApp(App[None]):
 
     ENABLE_COMMAND_PALETTE = False
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "stop", show=False),
+        Binding("escape", "escape", show=False),
         Binding("shift+tab", "next_mode", show=False, priority=True),
         Binding("ctrl+o", "toggle_steps", show=False, priority=True),
+        Binding("ctrl+b", "to_background", show=False, priority=True),
+        Binding("ctrl+l", "redraw", show=False),
+        Binding("alt+p", "type_command('/model')", show=False),
     ]
     CSS = """
     Screen { background: #2b2b2e; color: #e8e8ea; layers: base; }
@@ -572,9 +646,9 @@ class ChatApp(App[None]):
     SendButton { width: 5; text-align: center; background: #d97757; color: #ffffff; text-style: bold; }
     """
 
-    def __init__(self, chat: Callable[["ChatApp"], Awaitable[object]], *, folder: str = "", sessions: bool = False):
+    def __init__(self, chat: Callable[["ChatApp"], Awaitable[object]], *, sessions: bool = False):
         super().__init__()
-        self._chat, self._folder, self._sessions = chat, folder, sessions
+        self._chat, self._sessions = chat, sessions
         self.error: Exception | None = None  # what ended the chat, for the caller to report
         self.progress = ScreenProgress(self)
         self.status = ChatStatus("")
@@ -587,12 +661,13 @@ class ChatApp(App[None]):
         self._last_text, self._line = "", ""
         self._busy, self._leaving = False, False
         self._on_stop: Callable[[], object] | None = None
+        self._last_esc = 0.0
         self._label, self._since = "starting…", time.monotonic()
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
             yield Static("New chat", id="title", markup=False)
-            yield Static(self._folder, id="folder", markup=False)
+            yield Static(id="folder", markup=False)
             yield Chip("+ New", "/clear")
             if self._sessions:
                 yield Chip("Sessions", "/resume")
@@ -700,6 +775,15 @@ class ChatApp(App[None]):
         value = question.answer.result()
         self.ui(self._close_question, question)
         return value
+
+    def outside(self, use_terminal: Callable[[], Any]) -> Any:
+        """Give the whole terminal to something else. From the app's own thread only."""
+        with self.suspend():
+            return use_terminal()
+
+    def give_back(self, text: str) -> None:
+        """A message that was taken back, to change and send again."""
+        self.ui(self.composer.set_text, text)
 
     def run_lab(self, name: str, text: str, status: ChatStatus) -> None:
         """A demo of the lab gets the whole terminal, then the chat comes back."""
@@ -871,7 +955,9 @@ class ChatApp(App[None]):
         for name, text in chips.items():
             self._set(f"#{name}", text)
         context = "" if status.context is None else f"{status.context:.0f}% context · "
-        self._set("#meter", f"{context}${status.cost:.4f}")
+        tasks = f"{len(status.background)} in background · " if status.background else ""
+        self._set("#meter", f"{tasks}{context}${status.cost:.4f}")
+        self._set("#folder", str(Path.cwd()).replace(str(Path.home()), "~", 1))  # /cd can change it
         self._set("#send", "■" if self._busy else "↑")
 
     def _set(self, selector: str, text: str) -> None:
@@ -895,14 +981,30 @@ class ChatApp(App[None]):
             return
         self.composer.remember(line)
         command, _, value = line.partition(" ")
-        if self._busy and self.status.change and command in ("/mode", "/model"):
+        if command == "/copy":
+            self._copy_answer(int(value) if value.strip().isdigit() else 1)
+            return
+        if self._busy and self.status.change and command in LIVE:
             self._line = line
             self.run_worker(self.status.change(command, value.strip()))
+            return
+        if self._busy and self.status.steer and not self._queued and not line.startswith(("/", "!")):
+            self._finish_reply_if_cut()  # what is being written belongs above this message
+            self._show_user(line)
+            self.timeline.anchor()
+            self.run_worker(self.status.steer(line))
             return
         self._queued.append(line)
         self.timeline.anchor()
         self._draw_status()
         self._lines.put(line)
+
+    def _copy_answer(self, number: int) -> None:
+        answers = [note.answer for note in self.query(Footnote) if note.answer]
+        if 0 < number <= len(answers):
+            self.copy_to_clipboard(answers[-number])
+        else:
+            self.notify("No such answer on the screen")
 
     def toggle_files(self) -> None:
         if opened := self.query(FilePicker):
@@ -918,7 +1020,7 @@ class ChatApp(App[None]):
                 name = f"~/{path.relative_to(Path.home()).as_posix()}"
             else:
                 name = path.as_posix()
-            self.composer.insert(f'@"{name}" ' if " " in name else f"@{name} ")
+            self.composer.attach(name)
         self.query_one(FilePicker).action_close()
 
     def send_or_stop(self) -> None:
@@ -972,6 +1074,26 @@ class ChatApp(App[None]):
             if self.status.change:
                 self.run_worker(self.status.change("/mode", self.status.permission_mode))
 
+    def action_escape(self) -> None:
+        """Stops the turn. Twice without one: empties the box, or goes back in the conversation."""
+        twice, self._last_esc = time.monotonic() - self._last_esc < ESC_TWICE, time.monotonic()
+        if self._busy or not twice:
+            self.action_stop()
+        elif self.composer.text:
+            self.composer.clear()
+        elif self.status.permission_mode:  # only Claude Code can go back
+            self.submit("/rewind")
+
+    def action_redraw(self) -> None:
+        self.refresh(layout=True)
+
+    def action_type_command(self, command: str) -> None:
+        self.submit(command)
+
+    def action_to_background(self) -> None:
+        if self._busy and self.status.to_background:
+            self.run_worker(self.status.to_background())
+
     def action_toggle_steps(self) -> None:
         steps = list(self.query(Step))
         opened = not all(step.has_class("open") for step in steps)
@@ -995,7 +1117,7 @@ class ChatApp(App[None]):
 
 
 def run_chat(chat: Callable[[ChatApp], Awaitable[object]], *, sessions: bool = False) -> None:
-    app = ChatApp(chat, folder=str(Path.cwd()).replace(str(Path.home()), "~", 1), sessions=sessions)
+    app = ChatApp(chat, sessions=sessions)
     app.run()
     if app.error:
         raise app.error

@@ -1,8 +1,9 @@
 """Sessions: continue, resume, fork and rewind a conversation."""
 
 import asyncio
+import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
@@ -14,6 +15,7 @@ from claude_agent_sdk import (
     ResultMessage,
     SystemMessage,
     fork_session,
+    get_session_info,
     get_session_messages,
     list_sessions,
 )
@@ -43,10 +45,10 @@ async def _message(prompt: str, uuid: str) -> AsyncIterator[dict[str, Any]]:
     }
 
 
-def _is_own_turn(message: ResultMessage, sent: str) -> bool:
-    """True for a turn Claude started by itself, before it got to our message."""
-    by_itself = message.origin is not None and message.origin.get("kind") == "task-notification"
-    return by_itself and sent not in (message.user_message_uuids or [message.user_message_uuid or ""])
+NEXT_TURN_SECONDS = 15.0  # Claude Code starts on a waiting message at once; after this it will not come
+
+
+BACKGROUND_RETRY_SECONDS = 1.0
 
 
 class Conversation:
@@ -63,6 +65,8 @@ class Conversation:
         self.commands: dict[str, str] = {}  # the slash commands of Claude Code: name -> description
         self.session_id = None if config.fork_session else config.resume
         self._model: str | None = None  # the one chosen in this session
+        self._waiting: set[str] = set()  # ids of our messages that have no answer yet
+        self._cut: tuple[str | None] | None = None  # went back to after this message; only the next turn stores that
 
     async def __aenter__(self) -> "Conversation":
         await self._open()
@@ -81,6 +85,8 @@ class Conversation:
             await self._client.connect()
             info = await self._client.get_server_info() or {}
         self.commands = {f"/{c['name']}": c.get("description", "") for c in info.get("commands", [])}
+        self.known_models: list[dict[str, Any]] = info.get("models", [])  # those this account can use
+        self.background: dict[str, str] = {}  # running background tasks: id -> description
         self.permission_mode: str = info.get("current_permission_mode") or "default"
         self._pump = asyncio.create_task(self._receive())
 
@@ -88,29 +94,89 @@ class Conversation:
         self._pump.cancel()
         await self._client.disconnect()
 
+    async def _reopen(self, **changes: Any) -> None:
+        """Go on in a new process, with what was chosen so far and the rest of the budget: it counts from zero."""
+        cap = self._config.max_budget_usd
+        if cap is not None:
+            changes["max_budget_usd"] = max(cap - self._cost_so_far, 0.0001)
+        await self._close()
+        self._config = replace(self._config, fork_session=False, continue_last=False, **changes)
+        await self._open()
+        self.session_id, self._cut = self._config.resume, None
+
     async def switch_session(self, session_id: str) -> None:
         """Leave this session and continue another one."""
-        await self._close()
-        self._config = replace(self._config, resume=session_id, fork_session=False, continue_last=False)
-        await self._open()
-        self.session_id, self._model = session_id, None
+        self._model = None
+        await self._reopen(resume=session_id)
 
-    async def switch_effort(self, effort: str | None, mode: str) -> None:
-        """Claude Code takes the effort only at its start, so the session goes on in a new process."""
-        cap = self._config.max_budget_usd
-        if cap is not None:  # the new process counts from zero
-            cap = max(cap - self._cost_so_far, 0.0001)
+    def _stored_session(self) -> str | None:
+        """The session for another program: none before the first message, a shorter copy after going back."""
+        folder = str(Path.cwd())
+        if not self.session_id or not get_session_info(self.session_id, folder):
+            return None
+        if self._cut is None:
+            return self.session_id
+        keep = self._cut[0]
+        return fork_session(self.session_id, folder, up_to_message_id=keep).session_id if keep else None
+
+    async def hand_over(self, mode: str, use: Callable[[AgentConfig], tuple[str | None, Path]]) -> None:
+        """Let another program have this session, then go on with the session and folder it was left in."""
+        stored = self._stored_session()
+        chosen: dict[str, Any] = {"model": self._model or self._config.model, "permission_mode": mode}
         await self._close()
-        self._config = replace(
-            self._config,
-            effort=effort,
-            max_budget_usd=cap,
-            model=self._model or self._config.model,
-            permission_mode=mode,  # type: ignore[arg-type]
-        )
-        if self.session_id:
-            self._config = replace(self._config, resume=self.session_id, fork_session=False, continue_last=False)
-        await self._open()
+        session, folder = use(replace(self._config, resume=stored, **chosen))
+        os.chdir(folder)
+        await self._reopen(resume=session, **chosen)
+
+    async def _control(self, **request: Any) -> dict[str, Any]:
+        """A request that Claude Code knows and the SDK has no method for."""
+        try:
+            return await self._client._query._send_control_request(request) or {}  # type: ignore[union-attr]
+        except Exception as exc:  # the SDK raises a plain Exception when Claude Code says no
+            raise AgentRunError(redact(str(exc))) from exc
+
+    async def switch_effort(self, effort: str | None) -> None:
+        await self._control(subtype="apply_flag_settings", settings={"effortLevel": effort})
+        self._config = replace(self._config, effort=effort)
+
+    async def add_folder(self, folder: Path) -> None:
+        folders = [*self._config.add_dirs, folder]
+        permissions = {"additionalDirectories": [str(f) for f in folders]}
+        await self._control(subtype="apply_flag_settings", settings={"permissions": permissions})
+        self._config = replace(self._config, add_dirs=folders)
+
+    async def files_since(self, message_id: str) -> list[str]:
+        """The files that Claude changed from that message on, as far as they can be restored."""
+        found = await self._control(subtype="rewind_files", user_message_id=message_id, dry_run=True)
+        return found.get("filesChanged") or []
+
+    async def rewind(self, message_id: str) -> None:
+        """Take back that message and everything after it. rewind_files() does the same for files."""
+        done = await self._control(subtype="rewind_conversation", target_message_uuid=message_id)
+        if not done.get("rewound"):
+            await self.context()  # this reads a continued session, which is otherwise done by its first turn
+            done = await self._control(subtype="rewind_conversation", target_message_uuid=message_id)
+        if not done.get("rewound"):
+            raise AgentRunError(f"could not go back: {done.get('error') or 'Claude Code refused'}")
+        self._cut = (done.get("precedingAssistantUuid"),)
+
+    async def aside(self, question: str) -> str:
+        """Ask about the conversation without adding to it. Works during a turn too."""
+        return (await self._control(subtype="side_question", question=question)).get("response") or "(no answer)"
+
+    async def to_background(self) -> None:
+        """Running commands and subagents go on in the background, and the turn goes on without them."""
+        before = set(self.background)
+        for _ in range(6):  # a command can be moved only after its first seconds
+            await self._control(subtype="background_tasks")
+            await asyncio.sleep(BACKGROUND_RETRY_SECONDS)
+            if set(self.background) - before or not self._waiting:
+                return
+        raise AgentRunError("nothing is running that can go on in the background")
+
+    async def stop_task(self, task_id: str) -> None:
+        with sdk_errors():
+            await self._client.stop_task(task_id)
 
     async def _receive(self) -> None:
         """Read all the time: Claude also speaks between turns, for example when a background task ends."""
@@ -130,13 +196,38 @@ class Conversation:
             for name in message.data.get("slash_commands", []):
                 self.commands.setdefault(f"/{name}", "")
 
-    async def stream(self, prompt: str) -> AsyncIterator[AgentEvent]:
-        """Send one message and yield events until the answer is complete. Context carries over to the next call."""
-        translator, sent = MessageTranslator(), str(uuid4())
+    async def _send(self, text: str) -> None:
+        sent = str(uuid4())
+        self._waiting.add(sent)
+        self._cut = None
         with sdk_errors():
-            await self._client.query(_message(prompt, sent))
+            await self._client.query(_message(text, sent))
+
+    async def steer(self, text: str) -> None:
+        """A message for the running turn. Claude reads it after the tool call at hand, or answers it right after."""
+        await self._send(text)
+
+    def _answered(self, message: ResultMessage) -> bool:
+        """Is this the last result to wait for? Claude may still be busy with a turn it started by itself."""
+        ids = set(message.user_message_uuids or [message.user_message_uuid or ""])
+        by_itself = message.origin is not None and message.origin.get("kind") == "task-notification"
+        if ids == {""} and not by_itself:  # it does not say which message this answers
+            self._waiting.clear()
+        self._waiting -= ids
+        return not self._waiting
+
+    async def stream(self, prompt: str) -> AsyncIterator[AgentEvent]:
+        """Send one message and yield events until it is answered. Context carries over to the next call."""
+        translator, between = MessageTranslator(self.background), False
+        self._waiting.clear()
+        await self._send(prompt)
+        with sdk_errors():
             while True:
-                message = await self._inbox.get()
+                try:
+                    message = await asyncio.wait_for(self._inbox.get(), NEXT_TURN_SECONDS if between else None)
+                except TimeoutError:
+                    return
+                between = False
                 if isinstance(message, _End):
                     self._inbox.put_nowait(message)  # the next turn has to find it too
                     if message.error:
@@ -147,15 +238,15 @@ class Conversation:
                     yield event
                 self.session_id = translator.result.session_id or self.session_id
                 if isinstance(message, ResultMessage):
-                    if not _is_own_turn(message, sent):
+                    if self._answered(message):
                         break
-                    yield self._result(translator)  # Claude was busy with a background task; ours comes next
-                    translator = MessageTranslator()
+                    yield self._result(translator)
+                    translator, between = MessageTranslator(self.background), True
         yield self._result(translator)
 
     async def between_turns(self, until: asyncio.Future) -> AsyncIterator[AgentEvent]:
         """What Claude does by itself while the user types."""
-        translator = MessageTranslator()
+        translator = MessageTranslator(self.background)
         while not until.done():
             get = asyncio.create_task(self._inbox.get())
             await asyncio.wait({get, until}, return_when=asyncio.FIRST_COMPLETED)
@@ -172,7 +263,7 @@ class Conversation:
                 yield event
             if isinstance(message, ResultMessage):
                 yield self._result(translator)
-                translator = MessageTranslator()
+                translator = MessageTranslator(self.background)
 
     def _result(self, translator: MessageTranslator) -> AgentEvent:
         """The CLI reports the running total of the session; a result here is the cost of this turn only."""
@@ -211,7 +302,10 @@ class Conversation:
 
     async def rewind_files(self, user_message_id: str) -> None:
         """Restore files to how they were at that message. Needs AgentConfig(checkpoints=True)."""
-        await self._client.rewind_files(user_message_id)
+        try:
+            await self._client.rewind_files(user_message_id)
+        except Exception as exc:  # the SDK raises a plain Exception when Claude Code says no
+            raise AgentRunError(redact(str(exc))) from exc
 
 
 def resume_config(config: AgentConfig, session_id: str, *, fork: bool = False) -> AgentConfig:
@@ -223,20 +317,29 @@ def recent_sessions(directory: str | None = None, limit: int = 5):
     return list_sessions(directory=directory, limit=limit)
 
 
-def last_exchange(session_id: str) -> tuple[str, str]:
-    """The last question in a stored session of this folder and its answer, to show where it was left."""
-    question = answer = ""
-    for stored in get_session_messages(session_id, directory=str(Path.cwd())):
+@dataclass
+class Exchange:
+    """A question of the user and the last thing Claude said to it."""
+
+    question: str
+    answer: str = ""
+    message_id: str = ""  # of the question
+
+
+def exchanges(session_id: str | None) -> list[Exchange]:
+    """What a stored session of this folder holds, to show where it was left and to go back in it."""
+    found: list[Exchange] = []
+    for stored in get_session_messages(session_id, directory=str(Path.cwd())) if session_id else ():
         content = stored.message.get("content") or ""
         if not isinstance(content, str):
             content = "\n".join(b["text"] for b in content if b.get("type") == "text")
         # Claude Code adds blocks such as <system-reminder>, and this chat adds <bash-input>
         text = re.sub(r"<([a-z]+-[a-z-]+)>.*?</\1>", "", content, flags=re.DOTALL).strip()
         if text and stored.type == "user":
-            question, answer = text, ""
-        elif text:
-            answer = text
-    return question, answer
+            found.append(Exchange(text, message_id=stored.uuid))
+        elif text and found:
+            found[-1].answer = text
+    return found
 
 
 def fork_at(session_id: str, title: str | None = None) -> str:

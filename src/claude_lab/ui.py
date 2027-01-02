@@ -7,8 +7,10 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
+import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,16 @@ from claude_lab.common.models import CATALOG, MODELS, OLDER
 
 def is_tty() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def run_in_terminal(argv: list[str], env: Mapping[str, str]) -> None:
+    """Give the terminal to another program until it ends. Ctrl-C is for that program."""
+    # A handler, not SIG_IGN: the child would inherit "ignore".
+    previous = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        subprocess.run(argv, env=env, check=False)
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def show_answer(text: str) -> None:
@@ -221,8 +233,13 @@ class ChatStatus:
     context: float | None = None  # how full it is, in percent
     effort: str | None = None  # None: the default
 
-    # set by a chat that can change /mode and /model while Claude works
+    background: dict[str, str] = field(default_factory=dict)  # running tasks, kept current by the conversation
+
+    # set by a chat that can run some commands, such as /model, while Claude works
     change: Callable[[str, str], Any] | None = None
+    # set while a turn runs that can take one more message
+    steer: Callable[[str], Any] | None = None
+    to_background: Callable[[], Any] | None = None  # Ctrl+B: what the turn waits for goes on by itself
 
     def next_mode(self) -> None:
         if self.permission_mode is None:
@@ -233,8 +250,10 @@ class ChatStatus:
 
     def line(self) -> str:
         mode = self.permission_mode or self.approvals.mode
+        turns = f"{self.turns} turn(s) · ~${self.cost:.4f}"
         context = "" if self.context is None else f" · context {self.context:.0f}%"
-        return f"{self.model} (/model) · {mode} mode (Shift+Tab){context} · {self.turns} turn(s) · ~${self.cost:.4f}"
+        tasks = f" · {len(self.background)} in the background (/tasks)" if self.background else ""
+        return f"{self.model} (/model) · {mode} mode (Shift+Tab){context}{tasks} · {turns}"
 
 
 class CommandCompleter(Completer):

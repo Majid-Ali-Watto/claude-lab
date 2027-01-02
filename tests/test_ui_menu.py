@@ -25,7 +25,7 @@ def test_every_slash_command_is_a_real_command():
 
 def test_slash_command_keeps_the_chats_model_and_mode_and_sets_the_feature(monkeypatch, capsys):
     ran = []
-    monkeypatch.setattr(lab.subprocess, "run", lambda argv, env, check: ran.append((argv[4:], env.get("LAB_FEATURE"))))
+    monkeypatch.setattr(ui.subprocess, "run", lambda argv, env, check: ran.append((argv[4:], env.get("LAB_FEATURE"))))
     status = ui.ChatStatus("claude-haiku-5-5", permission_mode="plan")
     lab.run_command("/web", "", status)
     lab.run_command("/web", "q", status)

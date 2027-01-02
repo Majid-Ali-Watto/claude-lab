@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -38,12 +40,19 @@ class Talking(FakeConversation):
     def __init__(self):
         super().__init__()
         self.stopped, self.decisions, self.efforts, self.ask = asyncio.Event(), [], [], None
+        self.steered = []
 
     async def interrupt(self):
         self.stopped.set()
 
-    async def switch_effort(self, effort, mode):
-        self.efforts.append((effort, mode))
+    async def switch_effort(self, effort):
+        self.efforts.append(effort)
+
+    async def steer(self, text):
+        self.steered.append(text)
+
+    async def aside(self, question):
+        return f"aside: {question}"
 
     async def stream(self, prompt):
         self.prompts.append(prompt)
@@ -118,17 +127,33 @@ async def test_a_turn_shows_its_steps_one_answer_and_the_tokens():
         await until(lambda: not app.is_running)
 
 
-async def test_messages_typed_while_claude_works_wait_their_turn_and_esc_gives_them_back():
+async def test_a_message_typed_while_claude_works_reaches_the_running_turn():
     chat = Talking()
     async with opened(chat) as (app, pilot):
         await say(pilot, "wait")
         await until(lambda: chat.prompts == ["wait"])
-        await say(pilot, "next")
-        assert chat.prompts == ["wait"] and "queued: next" in shown(app, "#queued")[0]
+        await say(pilot, "also this")
+        await until(lambda: chat.steered == ["also this"])
+        await say(pilot, "/btw which file?")
+        await until(lambda: "btw, which file?\naside: which file?" in shown(app, ".notice"))
+        assert shown(app, ".user") == ["wait", "also this"] and not app._queued and chat.prompts == ["wait"]
         await pilot.press("escape")
         await until(lambda: not app._busy)
-        assert chat.prompts == ["wait"] and app.composer.text == "next"
+
+
+async def test_commands_typed_while_claude_works_wait_their_turn_and_esc_gives_them_back():
+    chat = Talking()
+    async with opened(chat) as (app, pilot):
+        await say(pilot, "wait")
+        await until(lambda: chat.prompts == ["wait"])
+        await say(pilot, "/compact")
+        await say(pilot, "next")  # stays behind the command
+        assert chat.prompts == ["wait"] and "queued: next" in shown(app, "#queued")[0] and not chat.steered
+        await pilot.press("escape")
+        await until(lambda: not app._busy)
+        assert chat.prompts == ["wait"] and app.composer.text == "/compact\nnext"
         assert any("Stopped" in text for text in shown(app, ".notice"))
+        app.composer.set_text("next")
         await pilot.press("enter")
         await until(lambda: chat.prompts == ["wait", "next"])
 
@@ -149,7 +174,7 @@ async def test_permission_is_answered_by_key_and_not_by_an_enter_meant_for_the_m
         await until(lambda: app.query(tui.Question))
         await pilot.press("enter")
         await pilot.pause()
-        assert len(chat.decisions) == 1 and app._queued == ["ab"]
+        assert len(chat.decisions) == 1 and chat.steered == ["ab"]
         await pilot.press("tab")
         await pilot.press("escape")
         await until(lambda: len(chat.decisions) == 2)
@@ -208,7 +233,7 @@ async def test_the_chips_change_mode_model_and_effort():
         await pilot.click("#effort")
         await until(lambda: app.focused in app.query("Question OptionList"))
         await pilot.press("4")
-        await until(lambda: chat.efforts == [("high", "default")])
+        await until(lambda: chat.efforts == ["high"])
         await until(lambda: shown(app, "#effort") == ["high effort"])
         await pilot.press("shift+tab")
         assert shown(app, "#mode") == ["acceptEdits mode"]
@@ -298,8 +323,8 @@ def test_the_full_screen_is_for_terminals_and_can_be_turned_off(monkeypatch):
     assert (len(opened), len(plain)) == (1, 2)
 
 
-async def test_a_new_effort_continues_the_session_with_its_model_mode_and_the_rest_of_the_budget(
-    monkeypatch, sdk_settings
+async def test_another_screen_gets_the_session_and_the_chat_goes_on_where_it_was_left(
+    monkeypatch, sdk_settings, tmp_path
 ):
     built = []
 
@@ -312,14 +337,75 @@ async def test_a_new_effort_continues_the_session_with_its_model_mode_and_the_re
             pass
 
     monkeypatch.setattr(sessions, "ClaudeSDKClient", Client)
+    monkeypatch.setattr(sessions, "get_session_info", lambda session_id, folder: session_id)
+    given = []
+
+    def use(config):
+        assert not FakeClient.instances[-1].connected  # two programs on one session would lose each other's work
+        given.append(config)
+        return "s-2", tmp_path / "moved"
+
+    (tmp_path / "moved").mkdir()
     async with sessions.Conversation(AgentConfig(max_budget_usd=0.5), sdk_settings) as chat:
         await chat.ask("one")  # costs 0.01
         await chat.switch_model("claude-opus-5-6")
-        await chat.switch_effort("high", "plan")
+        await chat.hand_over("plan", use)
+        assert chat.session_id == "s-2" and tmp_path.cwd() == tmp_path / "moved"
         assert (await chat.ask("two")).text == "reply to two"
+    assert (given[0].resume, given[0].model, given[0].permission_mode) == ("s-1", "claude-opus-5-6", "plan")
     new = built[-1]
-    assert (new.effort, new.resume, new.model, new.permission_mode) == ("high", "s-1", "claude-opus-5-6", "plan")
+    assert (new.resume, new.model, new.permission_mode) == ("s-2", "claude-opus-5-6", "plan")
     assert new.max_budget_usd == pytest.approx(0.49)
+
+
+async def test_keys_search_put_aside_and_go_back():
+    chat = Talking()
+    async with opened(chat) as (app, pilot):
+        for text in ("fix the tests", "read the docs", "fix the build"):
+            app.composer.remember(text)
+        app.composer.set_text("fix")
+        await pilot.press("ctrl+r")
+        assert app.composer.text == "fix the build"
+        await pilot.press("ctrl+r")
+        assert app.composer.text == "fix the tests"
+        await pilot.press("ctrl+s")
+        assert app.composer.text == ""
+        await pilot.press("ctrl+s")
+        assert app.composer.text == "fix the tests"
+        await pilot.press("escape", "escape")  # empties the box
+        assert app.composer.text == ""
+        await pilot.press("a", "backslash", "enter", "b")
+        assert app.composer.text == "a\nb"
+        app.composer.clear()
+        sent = []
+        app.submit = sent.append
+        await asyncio.sleep(tui.ESC_TWICE)
+        await pilot.press("escape", "escape")
+        assert sent == ["/rewind"]
+
+
+async def test_a_pasted_picture_is_attached_as_a_file(monkeypatch):
+    png = b"\x89PNG..."
+    monkeypatch.setattr(tui.shutil, "which", lambda name: name == "wl-paste")
+    monkeypatch.setattr(tui.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=png))
+    async with opened(Talking()) as (app, pilot):
+        app.composer.set_text("what is")
+        await pilot.press("ctrl+v")
+        before, _, path = app.composer.text.partition(" @")  # not "is@/tmp": that is no file for Claude Code
+        assert before == "what is" and Path(path.strip()).read_bytes() == png
+
+
+async def test_copy_takes_the_last_answer_or_an_earlier_one(monkeypatch):
+    copied = []
+    monkeypatch.setattr(tui.ChatApp, "copy_to_clipboard", lambda self, text: copied.append(text))
+    async with opened(Talking()) as (app, pilot):
+        for n, text in enumerate(("one", "two"), 1):
+            await say(pilot, text)
+            await until(lambda n=n: len(app.query(tui.Footnote)) == n and not app._busy)
+        app.submit("/copy")
+        app.submit("/copy 2")
+        app.submit("/copy 9")
+        assert copied == ["answer to **two**", "answer to **one**"]
 
 
 async def test_the_file_picker_takes_several_files_from_outside_the_folder(tmp_path, monkeypatch):

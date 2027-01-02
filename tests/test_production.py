@@ -5,8 +5,10 @@ import stat
 from pathlib import Path
 
 import pytest
+from claude_agent_sdk import SDKSessionInfo
 
 from claude_lab import config
+from claude_lab.agent_sdk import sessions
 from claude_lab.agent_sdk.hooks import AuditLog
 from claude_lab.agent_sdk.options import AgentConfig, sdk_env
 from claude_lab.agent_sdk.policy import glob_hits_secrets, is_secret_path
@@ -161,10 +163,13 @@ def test_workflow_changes_nothing_without_a_yes(monkeypatch, capsys):
     assert len(seen) == 1 and "the plan" in captured.out and "not approved" in captured.err
 
 
+ID = "2f47f8a0-4f10-4360-aee0-804b4ee2de76"
+
+
 @pytest.fixture
 def asked(monkeypatch):
     """The configs of `sdk ask` runs, with a fake conversation."""
-    from claude_lab.agent_sdk import claude_code, sessions
+    from claude_lab.agent_sdk import claude_code
 
     monkeypatch.setattr(claude_code, "is_trusted", lambda folder: True)
     seen = []
@@ -193,8 +198,9 @@ def test_sdk_ask_has_the_defaults_of_claude_code(asked, monkeypatch):
     c = asked[0]
     assert c.like_claude_code and c.system_prompt["preset"] == "claude_code" and c.setting_sources is None
     assert (c.model, c.permission_mode, c.max_turns, c.max_budget_usd, c.hooks, c.can_use_tool) == (None,) * 6
+    monkeypatch.setattr(sessions, "recent_sessions", lambda folder, limit: [SDKSessionInfo("newest", "", 0)])
     assert main(["sdk", "ask", "hi", "-q", "--mode", "read-only", "-c"]) == 0
-    assert asked[1].permission_mode == "plan" and asked[1].continue_last
+    assert asked[1].permission_mode == "plan" and asked[1].resume == "newest"
     assert main(["sdk", "ask", "hi", "-q", "--permission-mode", "auto"]) == 0 and asked[2].permission_mode == "auto"
     monkeypatch.setenv("LAB_MODEL", "opus")
     monkeypatch.setenv("LAB_AUDIT_LOG", "audit.jsonl")
@@ -212,11 +218,17 @@ def test_an_untrusted_folder_starts_nothing(asked, monkeypatch, capsys, action):
     assert not asked and "not trusted" in capsys.readouterr().err
 
 
-def test_sdk_options_reach_the_agent(asked):
-    args = ["--resume", "s-1", "--fork", "--max-turns", "3", "--max-cost", "0.2", "--effort", "low", "-q"]
+def test_sdk_options_reach_the_agent(asked, monkeypatch):
+    monkeypatch.setattr(sessions, "fork_at", lambda session: f"copy of {session}")
+    args = ["--resume", ID, "--fork", "--max-turns", "3", "--max-cost", "0.2", "--effort", "low", "-q"]
     assert main(["sdk", "ask", "hi", *args]) == 0
     c = asked[0]
-    assert (c.resume, c.fork_session, c.max_turns, c.max_budget_usd, c.effort) == ("s-1", True, 3, 0.2, "low")
+    assert (c.resume, c.max_turns, c.max_budget_usd, c.effort) == (f"copy of {ID}", 3, 0.2, "low")
+    args = ["--add-dir", "..", "--allowedTools", "Bash(git *)", "Edit", "--permission-mode", "manual", "--agent", "x"]
+    assert main(["sdk", "ask", "hi", *args, "-q"]) == 0
+    c = asked[1]
+    assert (c.allowed_tools, c.permission_mode, c.extra_args) == (["Bash(git *)", "Edit"], "default", {"agent": "x"})
+    assert c.add_dirs == [Path("..").resolve()]
 
 
 def test_bad_arguments_and_version(capsys):
